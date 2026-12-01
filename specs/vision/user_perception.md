@@ -11,6 +11,7 @@ tests:
   - tests/test_bridge.py
   - tests-e2e/test_perception.py
   - tests-e2e/test_custom_faces.py
+  - tests-e2e/test_face_range.py
 ---
 
 # User perception — detecting the people in front of the robot (`face_detection.py`, `yunet.py`)
@@ -317,7 +318,7 @@ The fake has no detector of its own and needs none: the default config runs no l
 - **vision-modules:** a face detector from it (its MediaPipe landmarker) runs in the bridge as a `custom` detector; a recogniser or other face module a client runs over `bridge.faces`.
 - **[robot.md](../core/robot.md):** the consumed slice reaches the camera through the feed alone (`media.get_frame`) and the daemon's tracking not at all.
 - **[sim_daemon.md](../daemon/sim_daemon.md):** the sim's faces are detected by the bridge from the camera stream the launcher feeds — the rendered eye camera under the viewer or, on Linux, headless through the launcher's offscreen render, or a host webcam headless or not; a macOS headless sim without a webcam has no camera and its detector reads inactive.
-- **[sim_scene.md](../testing/sim_scene.md) / [testing.md](../testing/testing.md) / [testing_support.md](../testing/testing_support.md):** a show / hide of the portrait on the viewer sim asserts *appeared* / *left* on `faces.changes()`, and an arrival then a departure (`"left"`) on `users.changes(every=True)`; an emotion turning the head off a portrait publishes nothing on `users`; a recognising custom detector (the shipped one wrapped with the test's own correlation against portraits enrolled from the sim's camera) keeps a portrait stepping into the followed one's spot apart — its own id, the other leaving, the head switching (`tests-e2e/test_custom_faces.py`); the live harness configures `yunet`.
+- **[sim_scene.md](../testing/sim_scene.md) / [testing.md](../testing/testing.md) / [testing_support.md](../testing/testing_support.md):** a show / hide of the portrait on the viewer sim asserts *appeared* / *left* on `faces.changes()`, and an arrival then a departure (`"left"`) on `users.changes(every=True)`; an emotion turning the head off a portrait publishes nothing on `users`; a recognising custom detector (the shipped one wrapped with the test's own correlation against portraits enrolled from the sim's camera) keeps a portrait stepping into the followed one's spot apart — its own id, the other leaving, the head switching (`tests-e2e/test_custom_faces.py`); with a range set, in a session of its own, a portrait beyond it is found by the detector (run by the test on the feed's frame, the control) and reported nowhere, arrives once moved within it and leaves as `"left"` once moved back (`tests-e2e/test_face_range.py`); the live harness configures `yunet`.
 
 ## Open questions
 

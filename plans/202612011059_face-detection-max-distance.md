@@ -11,6 +11,7 @@ Implements `specs/vision/user_perception.md` ("The range") and the `face_detecti
 - `src/reachy_mini_bridge/bridge.py` — the config's value handed to the loop
 - `src/reachy_mini_bridge/setup.py` — the block's description names the range
 - `tests/test_config.py`, `tests/test_face_detection.py`, `tests/test_bridge.py` — the tests below
+- `tests-e2e/test_face_range.py` — the live test, in a bridge session of its own (the range is config-only); listed in `AGENTS.md` and `tests-e2e/conftest.py`
 - `specs/vision/user_perception.md`, `specs/core/config.md`, `specs/_index.md` — the design
 - `docs/reference/configuration.md`, `docs/guides/perception-and-tracking.md`, `examples/configs/full.json` — the field documented and listed
 
@@ -27,4 +28,5 @@ Implements `specs/vision/user_perception.md` ("The range") and the `face_detecti
 - `tests/test_config.py`: the field parsed (a number, null), each bad value refused with the field named.
 - `tests/test_face_detection.py`: on the tracks, a face that may not open a track opens none, continues one, and a stranger beside it gets nothing.
 - `tests/test_bridge.py`: on the fake with a stub detector, a face beyond the limit is in neither report; a face in the margin that was never within the range neither; a face within it arrives; the user stays, seen, through a step back into the margin; beyond it they leave as `"left"`.
+- `tests-e2e/test_face_range.py`, on a sim with a camera: a portrait beyond the limit is found by the shipped detector run on the feed's frame and is in neither report; moved within the limit it arrives; moved back it leaves as `"left"`.
 - `uv run ruff check`, `uv run ruff format`, `uv run pyright`, `uv run pytest`.

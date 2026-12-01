@@ -99,7 +99,7 @@ Some tests call real external services over the network. They live in `tests-e2e
 
 ### Running the live e2e tests
 
-The `live_bridge` fixture brings up the daemon itself — **don't start one by hand**. It borrows a daemon already ready at the address (and leaves it running), otherwise spawns one for the whole run and stops it at the end; each test file gets a bridge session of its own over it. The tier is one file per subject, each sharing one capability gate (`test_motors`, `test_audio`, `test_motion`, `test_perception`, `test_head_tracking`, `test_sim_displays`, `test_custom_faces`, `test_scene_props`), so a headless run skips the camera files whole and `-rs` reads by subject:
+The `live_bridge` fixture brings up the daemon itself — **don't start one by hand**. It borrows a daemon already ready at the address (and leaves it running), otherwise spawns one for the whole run and stops it at the end; each test file gets a bridge session of its own over it. The tier is one file per subject, each sharing one capability gate (`test_motors`, `test_audio`, `test_motion`, `test_perception`, `test_head_tracking`, `test_sim_displays`, `test_custom_faces`, `test_face_range`, `test_scene_props`), so a headless run skips the camera files whole and `-rs` reads by subject:
 
 | Target | Command | What the harness does |
 |---|---|---|
