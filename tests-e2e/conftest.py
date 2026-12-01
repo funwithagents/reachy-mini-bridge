@@ -14,8 +14,8 @@
 #
 # The tier is one file per subject, each gated through its `pytestmark`
 # (specs/testing/testing.md): test_motors / test_motion (`motion`), test_audio (`audio`),
-# test_perception (`camera`, then `props:face`), test_head_tracking and test_custom_faces
-# (`camera` + `props:face`), test_sim_displays (`camera` + `props:face` + `face_markers`),
+# test_perception (`camera`, then `props:face`), test_head_tracking, test_custom_faces and
+# test_face_range (`camera` + `props:face`), test_sim_displays (`camera` + `props:face` + `face_markers`),
 # test_scene_props (`camera` + `props:card`); a test needing more adds its own mark. The
 # fixtures several of them share — `face_scene`, `emotions_library` — are the plugin
 # module's too.

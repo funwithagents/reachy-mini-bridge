@@ -28,7 +28,7 @@ The shape and the constructor trio mirror [`tts-engine`'s configuration](https:/
   "daemon": { "spawn": "auto", "headless": false, "camera": { "source": "webcam" } },
   "tts":    { "module": { "type": "elevenlabs", "api_key_env": "ELEVENLABS_API_KEY", "voice_id": "..." } },
   "audio":  { "xvf3800": null },
-  "face_detection": { "detector": "yunet", "enabled": true, "width": 640, "score_threshold": null, "target_fps": null },
+  "face_detection": { "detector": "yunet", "enabled": true, "width": 640, "score_threshold": null, "target_fps": null, "max_distance_m": null },
   "motion": { "presence": true, "idle": "breathing", "wobbling": true, "tracking": { "enabled": true } }
 }
 ```
@@ -215,7 +215,7 @@ The value is carried verbatim to `MediaSession(robot, audio_config=...)`, whose 
 
 ### `face_detection` block → `FaceDetectionSettings`
 
-Face detection ([user_perception.md](../vision/user_perception.md)): which detector finds the faces, whether the detection loop runs from session entry, and what the detector may cost. Detection is opt-in: with no detector named, nothing is detected and nothing tracks. The block is named for the module and the verb (`face_detection.py`, `set_face_detection`); `bridge.faces` is its output. Each switch has a runtime counterpart — `set_face_detection(enabled)` for the switch, `set_face_detector(factory)` for the custom detector ([bridge.md](bridge.md) "Faces"); `width`, `score_threshold` and `target_fps` are read when the loop starts.
+Face detection ([user_perception.md](../vision/user_perception.md)): which detector finds the faces, whether the detection loop runs from session entry, and what the detector may cost. Detection is opt-in: with no detector named, nothing is detected and nothing tracks. The block is named for the module and the verb (`face_detection.py`, `set_face_detection`); `bridge.faces` is its output. Each switch has a runtime counterpart — `set_face_detection(enabled)` for the switch, `set_face_detector(factory)` for the custom detector ([bridge.md](bridge.md) "Faces"); `width`, `score_threshold`, `target_fps` and `max_distance_m` are read when the loop starts.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
@@ -224,6 +224,7 @@ Face detection ([user_perception.md](../vision/user_perception.md)): which detec
 | `width` | positive integer \| null | `640` | The width in pixels the shipped detector works at: the frame is subsampled by an integer stride to about this width before detection, every point scaled back. `null`: the full frame, no subsampling. Cost per frame against precision: 640 costs about four times upstream's own 320, and is where YuNet's eye-line roll becomes usable within about half a metre of the Lite — what the head tracker's mirroring reads ([user_perception.md](../vision/user_perception.md) "The shipped detector — `yunet.py`"). `320` is the floor for the robot's own compute, at the price of the mirror. A custom detector's working width is its author's, so the field plays no part with `custom`. |
 | `score_threshold` | number in (0, 1) \| null | `null` | The confidence YuNet keeps a face from, strictly between 0 and 1: upstream's `score_threshold`, the cut on the geometric mean of its classification and objectness heads. `null`: upstream's own default (0.6 in `reachy_mini` 1.11), followed if upstream changes it. Raised, a doubtful face — a poster, a reflection, a profile, a face far away or in the dark — is not reported; lowered, those faces are, with more false detections, which the users' confirmation ([user_perception.md](../vision/user_perception.md) "The users present") absorbs when they last a frame or two. A custom detector's threshold is its author's, so the field plays no part with `custom`. |
 | `target_fps` | positive number \| null | `null` | A ceiling on detections per second, enforced by the loop skipping frames, for every detector. `null`: once per new camera frame. A ceiling, not a guarantee: the loop never detects faster than the feed delivers frames or the detector returns. The lever for the wireless robot, whose camera streams at a nominal 30 fps. |
+| `max_distance_m` | positive number \| null | `null` | How far from the robot's camera a face may be to count, in metres, enforced by the loop for every detector. `null`: no limit. A face beyond it is not reported on `bridge.faces` and is nobody's user, so the head never follows it; a user already present is kept through a margin of an eighth of the limit beyond it, and leaves (`"left"`) once past that ([user_perception.md](../vision/user_perception.md) "The range"). The distance is an estimate from the face's size, so the limit cuts at about this value. |
 | `face_detector` | a zero-argument callable returning a `FaceDetector`, or `None` — **Python only** | `None` | The custom detector's factory, used when `detector` is `"custom"` (set on the dataclass, as `motion.idle_move` is; a JSON file names the source and code supplies the detector). Checked at session entry: `"custom"` with none registered fails bring-up with `ValueError`. |
 
 ```python
@@ -238,6 +239,8 @@ class FaceDetectionSettings:
     score_threshold: float | None = None
     # a ceiling on detections per second; None = once per new frame
     target_fps: float | None = None
+    # how far a face may be to count, in metres; None = no limit
+    max_distance_m: float | None = None
     # Python only: the custom detector's factory
     face_detector: Callable[[], FaceDetector] | None = None
 ```
@@ -361,7 +364,7 @@ All enforced by `ReachyMiniConfig.from_dict` (delegating to `DaemonConfig.from_d
 - Invalid JSON raises `ConfigError` (with the file path from `from_json_file`).
 - The top-level value and the `robot`, `daemon`, `tts`, `audio`, `face_detection`, and `motion` blocks must be JSON objects (`tts` may be `null`); `backend` is the one top-level scalar. Shape failures raise `ConfigError`, never a raw `AttributeError` / `TypeError`.
 - Unknown top-level keys, and unknown keys inside `daemon` / `daemon.camera` / `daemon.audio` / `daemon.sim_displays` / `audio` / `face_detection` / `motion`, raise `ConfigError` naming the key (the blocks are ours, so a typo is caught); so do unknown keys in `motion.tracking` and its three sub-objects. Unknown keys inside `robot` raise `ConfigError` per the upstream-signature check above; `tts.module` is left to tts-engine.
-- `face_detection.detector` is `null` or one of {`yunet`, `custom`}; `face_detection.enabled` is a boolean; `face_detection.width` is `null` or a positive integer other than `bool`; `face_detection.score_threshold` is `null` or a number strictly between 0 and 1 other than `bool`; `face_detection.target_fps` is `null` or a positive finite number other than `bool`; `face_detection.face_detector` in a dict / JSON config is a `ConfigError` (it is set from code, as `motion.idle_move` is).
+- `face_detection.detector` is `null` or one of {`yunet`, `custom`}; `face_detection.enabled` is a boolean; `face_detection.width` is `null` or a positive integer other than `bool`; `face_detection.score_threshold` is `null` or a number strictly between 0 and 1 other than `bool`; `face_detection.target_fps` is `null` or a positive finite number other than `bool`; `face_detection.max_distance_m` is `null` or a positive finite number other than `bool`; `face_detection.face_detector` in a dict / JSON config is a `ConfigError` (it is set from code, as `motion.idle_move` is).
 - `face_detection.enabled: true` or `motion.tracking.enabled: true` with `face_detection.detector` `null` is a `ConfigError` naming both fields — the one cross-block rule, checked by `ReachyMiniConfig.from_dict` once both blocks are built. (A `ReachyMiniConfig` assembled directly in code is not validated; the bridge raises `ValueError` for the same contradiction at session entry, [user_perception.md](../vision/user_perception.md) "Configuration".)
 - `backend` ∈ {`real`, `sim`, `fake`}; `daemon.spawn` ∈ {`never`, `auto`, `always`}; `daemon.spawn != "never"` requires `backend` `sim` or `real`.
 - `daemon.kinematics_engine` ∈ {`analytical`, `placo`} (a string; the `placo` package's presence is [daemon.md](../daemon/daemon.md)'s check, at launch); `daemon.headless` / `daemon.preload_datasets` are booleans; `daemon.scene` a non-empty string or `null`; `daemon.startup_timeout` a positive finite number other than `bool` (`inf` / `nan` are rejected: the readiness deadline must be reachable, [../daemon/daemon.md](../daemon/daemon.md)).

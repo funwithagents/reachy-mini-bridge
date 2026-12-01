@@ -447,6 +447,9 @@ class FaceDetectionSettings:
     score_threshold: float | None = None
     # A ceiling on detections per second; None = once per new camera frame.
     target_fps: float | None = None
+    # How far from the robot's camera a face may be to count, in metres: a face beyond
+    # it is not reported and is nobody's user; None = no limit.
+    max_distance_m: float | None = None
     # Python only: the custom detector's factory, used when detector is "custom".
     face_detector: Callable[[], FaceDetector] | None = None
 
@@ -462,13 +465,21 @@ class FaceDetectionSettings:
         _reject_unknown_keys(
             block,
             "face_detection",
-            {"detector", "enabled", "width", "score_threshold", "target_fps"},
+            {
+                "detector",
+                "enabled",
+                "width",
+                "score_threshold",
+                "target_fps",
+                "max_distance_m",
+            },
         )
         detector = block.get("detector")
         enabled = block.get("enabled", False)
         width = block.get("width", DEFAULT_DETECT_WIDTH)
         score_threshold = block.get("score_threshold")
         target_fps = block.get("target_fps")
+        max_distance_m = block.get("max_distance_m")
         if detector is not None and detector not in FACE_DETECTORS:
             raise ConfigError(
                 f"'face_detection.detector' must be null or one of {FACE_DETECTORS}, "
@@ -502,12 +513,23 @@ class FaceDetectionSettings:
                 "'face_detection.target_fps' must be null or a positive number, "
                 f"got {target_fps!r}"
             )
+        if max_distance_m is not None and (
+            isinstance(max_distance_m, bool)
+            or not isinstance(max_distance_m, int | float)
+            or not math.isfinite(max_distance_m)
+            or max_distance_m <= 0
+        ):
+            raise ConfigError(
+                "'face_detection.max_distance_m' must be null or a positive number, "
+                f"got {max_distance_m!r}"
+            )
         return cls(
             detector=detector,
             enabled=enabled,
             width=width,
             score_threshold=None if score_threshold is None else float(score_threshold),
             target_fps=None if target_fps is None else float(target_fps),
+            max_distance_m=(None if max_distance_m is None else float(max_distance_m)),
         )
 
     @classmethod

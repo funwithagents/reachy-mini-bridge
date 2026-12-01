@@ -604,6 +604,24 @@ def test_a_track_unseen_past_the_net_is_dropped_whatever_the_view(
     assert tracks.update([_face(20, 24)], size, ts=5.1) == [2]
 
 
+def test_a_face_that_may_not_open_a_track_only_continues_one() -> None:
+    """The range's exit margin (specs/vision/user_perception.md "The range"): a face told
+    not to open a track gets none on its own, and continues the track of someone
+    already there."""
+    tracks = fd._FaceTracks(_counter())
+    size = (WIDTH, HEIGHT)
+    assert tracks.update([_face(20, 24)], size, opens=[False]) == []
+    assert tracks.unplaced == {0}
+    assert tracks.ids() == frozenset()
+    assert tracks.update([_face(20, 24)], size, opens=[True]) == [1]
+    # in the margin now: still track 1; a stranger there beside them gets nothing
+    ids = tracks.update([_face(50, 24), _face(21, 24)], size, opens=[False, False])
+    assert ids == [1]
+    assert tracks.unplaced == {0}
+    assert tracks.update([_face(21, 24)], size) == [1]
+    assert tracks.unplaced == frozenset()
+
+
 # --- the runner over the camera feed ------------------------------------------------------
 
 

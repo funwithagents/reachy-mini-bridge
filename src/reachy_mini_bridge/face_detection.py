@@ -109,6 +109,11 @@ UNOBSERVABLE_MAX_S = 20.0
 # real face does not restart the count.
 USER_CONFIRM_OBSERVATIONS = 3
 USER_CONFIRM_S = 0.3
+# The range's exit margin (specs/vision/user_perception.md "The range"): a face opens a
+# track within `face_detection.max_distance_m` and continues one up to this share beyond
+# it — the distance estimate wanders by about ±5 % of itself from frame to frame, so a
+# person standing at the limit neither arrives and leaves in turns nor flickers.
+MAX_DISTANCE_EXIT_SHARE = 0.125
 
 # The detectors a config names (specs/vision/user_perception.md "Detectors"); `None` is none.
 FACE_DETECTOR_NAMES = ("yunet", "custom")
@@ -474,6 +479,9 @@ class _FaceTracks:
         self.missing_s: dict[int, float] = {}
         self.identity: dict[int, str | None] = {}
         self.dropped: list[tuple[int, Literal["left", "unseen"]]] = []
+        # The indexes of the latest update's faces that got no track: beyond the range
+        # and continuing nobody ("The range").
+        self.unplaced: frozenset[int] = frozenset()
 
     def ids(self) -> frozenset[int]:
         """The ids of every track held: seen on the last observation or waiting through
@@ -487,9 +495,12 @@ class _FaceTracks:
         *,
         ts: float = 0.0,
         head_pose: npt.NDArray[np.float64] | None = None,
+        opens: Sequence[bool] | None = None,
     ) -> list[int]:
         """The ``track_id`` of each of ``faces``, in their order, on a frame of ``size``
-        (width, height) taken at ``ts`` — stamped ``head_pose`` when the feed knows it."""
+        (width, height) taken at ``ts`` — stamped ``head_pose`` when the feed knows it.
+        A face whose ``opens`` is false may continue a track and never opens one: left
+        without a track, it is skipped in the result and its index is in ``unplaced``."""
         from .head_tracking import in_frame
 
         max_jump = TRACK_MAX_JUMP_FACES if self._max_jump is None else self._max_jump
@@ -582,8 +593,12 @@ class _FaceTracks:
             missing[track.track_id] = track.missing_s
             identity[track.track_id] = track.identity
             survivors.append(track)
+        unplaced: set[int] = set()
         for f, track_id in enumerate(ids):
             if track_id is None:
+                if opens is not None and not opens[f]:
+                    unplaced.add(f)  # beyond the range, continuing nobody
+                    continue
                 u, v = centres[f]
                 track = _Track(
                     self._new_id(),
@@ -603,7 +618,74 @@ class _FaceTracks:
         self._tracks = survivors
         self.in_view, self.missing_s, self.dropped = verdicts, missing, dropped
         self.identity = identity
+        self.unplaced = frozenset(unplaced)
         return [track_id for track_id in ids if track_id is not None]
+
+
+def _reported(
+    face: PixelFace,
+    size: tuple[int, int],
+    track_id: int,
+    camera: CameraModel | None,
+    box_height_m: float,
+) -> Face:
+    """One detector's face on a frame of ``size`` as the report carries it, under
+    ``track_id``; its ``distance_m`` with a ``camera`` model."""
+    _width, height = size
+    x, y = _normalised(*_pixel_centre(face), size)
+    roll = pitch = yaw = None
+    if face.orientation is not None:
+        roll, pitch, yaw = (float(a) for a in face.orientation)
+    elif face.eyes is not None:
+        (right_x, right_y), (left_x, left_y) = face.eyes
+        roll = math.atan2(left_y - right_y, left_x - right_x)
+    reported = Face(
+        x=x,
+        y=y,
+        roll=roll,
+        size=face.bbox[3] / max(height, 1),
+        track_id=track_id,
+        bbox=(
+            float(face.bbox[0]),
+            float(face.bbox[1]),
+            float(face.bbox[2]),
+            float(face.bbox[3]),
+        ),
+        pitch=pitch,
+        yaw=yaw,
+        identity=face.identity,
+    )
+    if camera is None:
+        return reported
+    from .head_tracking import face_camera_point
+
+    point = face_camera_point(reported, camera, box_height_m)
+    distance = None if point is None else math.sqrt(float(point @ point))
+    return replace(reported, distance_m=distance)
+
+
+def _in_range(
+    faces: Sequence[PixelFace],
+    size: tuple[int, int],
+    camera: CameraModel,
+    box_height_m: float,
+    max_distance_m: float,
+) -> tuple[list[PixelFace], list[bool]]:
+    """The range (specs/vision/user_perception.md "The range"): the faces of ``faces``
+    kept — within ``max_distance_m`` plus its exit margin, or without a distance — and,
+    for each, whether it may open a track (within ``max_distance_m``) or only continue
+    one (in the margin)."""
+    kept: list[PixelFace] = []
+    opens: list[bool] = []
+    for face in faces:
+        distance = _reported(face, size, 0, camera, box_height_m).distance_m
+        if distance is not None and distance > max_distance_m * (
+            1.0 + MAX_DISTANCE_EXIT_SHARE
+        ):
+            continue
+        kept.append(face)
+        opens.append(distance is None or distance <= max_distance_m)
+    return kept, opens
 
 
 def report_from_pixels(
@@ -623,45 +705,12 @@ def report_from_pixels(
     faces in ``track_id`` order; the frame, its ``ts`` and ``head_pose`` carried over.
     With a ``camera`` model, each face's ``distance_m`` from its size against
     ``box_height_m``."""
-    _width, height = size
-    reported: list[Face] = []
-    for face, track_id in sorted(
-        zip(faces, track_ids, strict=True), key=lambda p: p[1]
-    ):
-        x, y = _normalised(*_pixel_centre(face), size)
-        roll = pitch = yaw = None
-        if face.orientation is not None:
-            roll, pitch, yaw = (float(a) for a in face.orientation)
-        elif face.eyes is not None:
-            (right_x, right_y), (left_x, left_y) = face.eyes
-            roll = math.atan2(left_y - right_y, left_x - right_x)
-        reported.append(
-            Face(
-                x=x,
-                y=y,
-                roll=roll,
-                size=face.bbox[3] / max(height, 1),
-                track_id=track_id,
-                bbox=(
-                    float(face.bbox[0]),
-                    float(face.bbox[1]),
-                    float(face.bbox[2]),
-                    float(face.bbox[3]),
-                ),
-                pitch=pitch,
-                yaw=yaw,
-                identity=face.identity,
-            )
+    reported = [
+        _reported(face, size, track_id, camera, box_height_m)
+        for face, track_id in sorted(
+            zip(faces, track_ids, strict=True), key=lambda p: p[1]
         )
-    if camera is not None:
-        from .head_tracking import face_camera_point
-
-        located: list[Face] = []
-        for face in reported:
-            point = face_camera_point(face, camera, box_height_m)
-            distance = None if point is None else math.sqrt(float(point @ point))
-            located.append(replace(face, distance_m=distance))
-        reported = located
+    ]
     return FaceReport(
         faces=tuple(reported),
         ts=frame.ts,
@@ -714,6 +763,7 @@ class FaceDetection:
         width: int | None = DETECT_WIDTH,
         score_threshold: float | None = None,
         target_fps: float | None = None,
+        max_distance_m: float | None = None,
         new_track_id: Callable[[], int] | None = None,
         camera: CameraModel | None = None,
         geometry: TrackGeometry | None = None,
@@ -727,6 +777,7 @@ class FaceDetection:
         self._width = width
         self._score_threshold = score_threshold
         self._target_fps = target_fps
+        self._max_distance_m = max_distance_m
         self._faces = faces
         self._users = users
         self._present = _Users()
@@ -1016,9 +1067,20 @@ class FaceDetection:
         self._account(call_s)
         height, width = frame.image.shape[:2]
         size = (int(width), int(height))
+        box_height_m = _box_height_m(detector)
+        # The range: a face beyond it is not a face of the report, and a face in its
+        # exit margin only continues the track of someone already there.
+        opens: list[bool] | None = None
+        if self._max_distance_m is not None and self._camera is not None:
+            faces, opens = _in_range(
+                faces, size, self._camera, box_height_m, self._max_distance_m
+            )
         track_ids = self._tracks.update(
-            faces, size, ts=frame.ts, head_pose=frame.head_pose
+            faces, size, ts=frame.ts, head_pose=frame.head_pose, opens=opens
         )
+        unplaced = self._tracks.unplaced
+        if unplaced:
+            faces = [face for f, face in enumerate(faces) if f not in unplaced]
         return report_from_pixels(
             faces,
             size,
@@ -1026,7 +1088,7 @@ class FaceDetection:
             track_ids,
             source=self._name,
             camera=self._camera,
-            box_height_m=_box_height_m(detector),
+            box_height_m=box_height_m,
         )
 
     async def _run(self) -> None:

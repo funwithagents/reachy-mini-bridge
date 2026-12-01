@@ -4074,6 +4074,81 @@ def test_faces_carry_their_distance_from_the_session_camera_model() -> None:
     assert half.distance_m == pytest.approx(face.distance_m / 2)
 
 
+def _face_of_height(height_px: float) -> PixelFace:
+    """A face at the centre of the fake's frame, its box ``height_px`` tall: the
+    smaller, the farther."""
+    return PixelFace(
+        bbox=(27.0, 23.5 - height_px / 2, 10.0, height_px), nose=(31.5, 23.5)
+    )
+
+
+def test_a_face_beyond_the_range_is_nobodys_face_and_nobodys_user(
+    fast_faces: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`face_detection.max_distance_m` (specs/vision/user_perception.md "The range"): a
+    face farther than it is not reported and never arrives; one that comes within it
+    does; a user stepping back into the exit margin stays, and leaves — as `"left"` —
+    once beyond it."""
+    monkeypatch.setattr(face_detection_module, "TRACK_LOST_S", 0.3)
+
+    async def distance_of(height_px: float) -> float:
+        scene = _Scene([_face_of_height(height_px)])
+        async with ReachyMiniBridge(_custom_config(scene, tracking=False)) as bridge:
+            report = await asyncio.wait_for(
+                bridge.faces.wait_for(lambda r: bool(r.faces)), timeout=2.0
+            )
+            distance = report.faces[0].distance_m
+            assert distance is not None
+            return distance
+
+    async def run(limit: float) -> None:
+        # a distance is the inverse of the box's height: 16 px is `limit`
+        far, margin, beyond = 16 / 2.0, 16 / 1.06, 16 / 1.25
+        scene = _Scene([_face_of_height(far)])
+        config = _custom_config(scene, tracking=False)
+        config.face_detection.max_distance_m = limit * 1.01
+        async with ReachyMiniBridge(config) as bridge:
+            await asyncio.wait_for(bridge.faces.wait_for(lambda r: r.active), 2.0)
+            seen = scene.calls
+            while scene.calls < seen + 8:  # well past the users' confirmation
+                await asyncio.sleep(0.02)
+            assert bridge.faces.value.faces == ()
+            assert bridge.users.value.users == ()
+            # in the margin without having been within the range: still nobody
+            scene.faces[:] = [_face_of_height(margin)]
+            seen = scene.calls
+            while scene.calls < seen + 8:
+                await asyncio.sleep(0.02)
+            assert bridge.faces.value.faces == ()
+            assert bridge.users.value.users == ()
+            # within the range: a face, then a user
+            scene.faces[:] = [_face_of_height(16)]
+            arrived = await asyncio.wait_for(
+                bridge.users.wait_for(lambda r: bool(r.users)), 3.0
+            )
+            user = arrived.users[0].track_id
+            # back into the margin: the same user, still seen
+            scene.faces[:] = [_face_of_height(margin)]
+            seen = scene.calls
+            while scene.calls < seen + 8:
+                await asyncio.sleep(0.02)
+            present = bridge.users.value.users
+            assert [u.track_id for u in present] == [user]
+            assert present[0].seen
+            assert [f.track_id for f in bridge.faces.value.faces] == [user]
+            # beyond the margin: gone from the frame's faces, and they leave
+            scene.faces[:] = [_face_of_height(beyond)]
+            left = await asyncio.wait_for(
+                bridge.users.wait_for(lambda r: bool(r.left)), 3.0
+            )
+            assert left.left == (UserDeparture(user, "left"),)
+            assert bridge.faces.value.faces == ()
+
+    limit = asyncio.run(distance_of(16))
+    assert asyncio.run(distance_of(8)) == pytest.approx(2 * limit)
+    asyncio.run(run(limit))
+
+
 def test_the_head_mirrors_a_tilted_person_without_feeding_back_on_itself() -> None:
     """End to end on the fake: the stub's image roll follows the head's own roll, so a
     tracker reading the image angle would run to its clamp; the bridge's settles at the
