@@ -95,8 +95,8 @@ _RAW_BLOCKS: dict[str, tuple[str, str, bool]] = {
         "Face detection",
         (
             "Which face detector runs on the camera (detector: null or 'yunet'), whether "
-            "it runs from the start (enabled), and its cost (width, score_threshold, "
-            "target_fps); as JSON."
+            "it runs from the start (enabled), its cost (width, score_threshold, "
+            "target_fps) and its range (max_distance_m); as JSON."
         ),
         False,
     ),

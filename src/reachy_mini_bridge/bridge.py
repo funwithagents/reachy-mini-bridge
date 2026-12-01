@@ -700,6 +700,7 @@ class ReachyMiniBridge:
                 width=cfg.face_detection.width,
                 score_threshold=cfg.face_detection.score_threshold,
                 target_fps=cfg.face_detection.target_fps,
+                max_distance_m=cfg.face_detection.max_distance_m,
                 new_track_id=self._new_face_track_id,
                 camera=camera_model,
                 geometry=self._tracker.track_geometry(),

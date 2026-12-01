@@ -480,7 +480,7 @@ def test_face_detection_block_sets_the_detector_the_switch_and_the_knobs() -> No
     )
     yunet = ReachyMiniConfig.from_json(
         '{"face_detection": {"detector": "yunet", "enabled": true, "width": 640,'
-        ' "score_threshold": 0.75, "target_fps": 2.5}}'
+        ' "score_threshold": 0.75, "target_fps": 2.5, "max_distance_m": 2}}'
     )
     assert yunet.face_detection == FaceDetectionSettings(
         detector="yunet",
@@ -488,6 +488,7 @@ def test_face_detection_block_sets_the_detector_the_switch_and_the_knobs() -> No
         width=640,
         score_threshold=0.75,
         target_fps=2.5,
+        max_distance_m=2.0,
     )
     whole = ReachyMiniConfig.from_dict({"face_detection": {"target_fps": 5}})
     assert whole.face_detection.target_fps == 5.0
@@ -498,6 +499,7 @@ def test_face_detection_block_sets_the_detector_the_switch_and_the_knobs() -> No
                 "width": None,
                 "score_threshold": None,
                 "target_fps": None,
+                "max_distance_m": None,
             }
         }
     )
@@ -505,6 +507,7 @@ def test_face_detection_block_sets_the_detector_the_switch_and_the_knobs() -> No
     assert nulls.face_detection.width is None
     assert nulls.face_detection.score_threshold is None
     assert nulls.face_detection.target_fps is None
+    assert nulls.face_detection.max_distance_m is None
 
 
 @pytest.mark.parametrize(
@@ -563,6 +566,11 @@ def test_a_switch_on_without_a_detector_is_a_config_error(data: dict[str, Any]) 
         ({"target_fps": float("nan")}, r"face_detection\.target_fps"),
         ({"target_fps": float("inf")}, r"face_detection\.target_fps"),
         ({"target_fps": True}, r"face_detection\.target_fps"),
+        ({"max_distance_m": 0}, r"face_detection\.max_distance_m"),
+        ({"max_distance_m": -1.5}, r"face_detection\.max_distance_m"),
+        ({"max_distance_m": float("inf")}, r"face_detection\.max_distance_m"),
+        ({"max_distance_m": True}, r"face_detection\.max_distance_m"),
+        ({"max_distance_m": "2"}, r"face_detection\.max_distance_m"),
         ({"target_fps": "5"}, r"face_detection\.target_fps"),
     ],
 )
