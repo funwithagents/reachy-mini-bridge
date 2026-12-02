@@ -1,0 +1,62 @@
+# Install Ubuntu packages through a cache of their .deb files (specs/testing/ci.md, "System packages").
+#
+# The archive mirror the hosted runners use is now and then slow enough to turn a 20 s install
+# into several minutes. The downloaded .deb files are kept in an Actions cache, keyed on the
+# package list and the ISO week: within a week a run installs from the cache and downloads
+# nothing; a new week starts from the last week's files, downloads only what changed, and saves
+# the result. `apt-get update` still runs, so the versions installed are the archive's current
+# ones, never a stale cache's.
+
+name: apt-install
+description: Install Ubuntu packages, their .deb files cached across runs
+inputs:
+  packages:
+    description: The packages to install, separated by spaces or newlines
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Cache key
+      id: key
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        list=$(echo $PACKAGES | tr ' ' '\n' | sort -u | tr '\n' ' ')
+        echo "list=$list" >> "$GITHUB_OUTPUT"
+        echo "hash=$(echo "$list" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+        echo "image=$ImageOS-$(uname -m)" >> "$GITHUB_OUTPUT"
+    - name: Restore the .deb files
+      id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/apt-archives
+        key: apt-${{ steps.key.outputs.image }}-${{ steps.key.outputs.hash }}-${{ steps.key.outputs.week }}
+        restore-keys: apt-${{ steps.key.outputs.image }}-${{ steps.key.outputs.hash }}-
+    - name: Install
+      shell: bash
+      env:
+        LIST: ${{ steps.key.outputs.list }}
+      run: |
+        archives="$HOME/.cache/apt-archives"
+        mkdir -p "$archives/partial"
+        # The archives directory is ours, not /var/cache/apt/archives, which the image's apt
+        # configuration may empty after each install.
+        apt_opts=(-o "Dir::Cache::Archives=$archives" -o Acquire::http::Timeout=30 -o Acquire::Retries=3)
+        sudo apt-get update
+        shopt -s nullglob
+        restored=("$archives"/*.deb)
+        sudo apt-get install -y --no-install-recommends "${apt_opts[@]}" $LIST
+        # Drop the files the archive no longer serves, so the cache does not grow week on week.
+        sudo apt-get autoclean "${apt_opts[@]}"
+        sudo rm -rf "$archives/partial" "$archives/lock"
+        sudo chown -R "$(id -u):$(id -g)" "$archives"
+        cached=("$archives"/*.deb)
+        echo "apt-install: ${#restored[@]} .deb files restored, ${#cached[@]} cached"
+    - name: Save the .deb files
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.cache/apt-archives
+        key: apt-${{ steps.key.outputs.image }}-${{ steps.key.outputs.hash }}-${{ steps.key.outputs.week }}
