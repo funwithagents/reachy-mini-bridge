@@ -14,7 +14,7 @@ Implements `specs/testing/ci.md` ("The runner", "System packages"; "Downloads, c
 ## Steps
 
 1. The composite action: a key from the image, the sorted list's hash and the ISO week; `actions/cache/restore` with the list's earlier weeks as fallback; `apt-get update`, `apt-get install --no-install-recommends` into the action's own `Dir::Cache::Archives`; `apt-get autoclean`; the directory handed back to the runner's user; `actions/cache/save` when the restore was not an exact hit.
-2. The workflow: the lists in `env`; the cache-key step writing the sdist-only packages' locked entries and uv's version to `.ci-source-builds`; `setup-uv` pinned to `UV_VERSION` and keyed on that file; `check` installs `APT_BUILD` only on a miss; the Linux fast tier `APT_RUNTIME` plus `APT_BUILD` on a miss; each live job `APT_RUNTIME`, `APT_LIVE` and `APT_BUILD` on a miss.
+2. The workflow: the lists in `env`; the cache-key step writing the sdist-only packages' locked entries and uv's version to `.ci-source-builds`; `setup-uv` pinned to `UV_VERSION` and keyed on that file; every Linux job installs `APT_BUILD` only on a miss, in a step of its own so its other lists keep their `.deb` cache key; the Linux fast tier `APT_RUNTIME`; each live job `APT_RUNTIME` and `APT_LIVE`.
 3. The spec and the map, as scoped.
 
 ## Verification

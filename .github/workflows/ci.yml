@@ -137,11 +137,18 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
           cache-dependency-glob: .ci-source-builds
-      - name: System packages (the bridge's run time; the build's on a uv cache miss)
+      # A list of its own, so the run-time list's .deb cache keeps its key whether the uv
+      # cache hits or not.
+      - name: System packages (to build from source, on a uv cache miss)
+        if: runner.os == 'Linux' && steps.uv.outputs.cache-hit != 'true'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_BUILD }}
+      - name: System packages (the bridge's run time)
         if: runner.os == 'Linux'
         uses: ./.github/actions/apt-install
         with:
-          packages: ${{ env.APT_RUNTIME }} ${{ steps.uv.outputs.cache-hit != 'true' && env.APT_BUILD || '' }}
+          packages: ${{ env.APT_RUNTIME }}
       - name: Sync (every group, against the lock)
         run: uv sync --locked
       - name: Fast tier
@@ -177,12 +184,17 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
           cache-dependency-glob: .ci-source-builds
-      - name: System packages (the bridge's run time, the live job's; the build's on a uv cache miss)
+      # A list of its own, so the run-time list's .deb cache keeps its key whether the uv
+      # cache hits or not.
+      - name: System packages (to build from source, on a uv cache miss)
+        if: steps.uv.outputs.cache-hit != 'true'
         uses: ./.github/actions/apt-install
         with:
-          packages: >-
-            ${{ env.APT_RUNTIME }} ${{ env.APT_LIVE }}
-            ${{ steps.uv.outputs.cache-hit != 'true' && env.APT_BUILD || '' }}
+          packages: ${{ env.APT_BUILD }}
+      - name: System packages (the bridge's run time, the live job's)
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_RUNTIME }} ${{ env.APT_LIVE }}
       - name: Sync (every group, against the lock)
         run: uv sync --locked
       - name: Hugging Face cache (emotions library, YuNet model, phonon model)
@@ -244,12 +256,17 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
           cache-dependency-glob: .ci-source-builds
-      - name: System packages (the bridge's run time, the live job's; the build's on a uv cache miss)
+      # A list of its own, so the run-time list's .deb cache keeps its key whether the uv
+      # cache hits or not.
+      - name: System packages (to build from source, on a uv cache miss)
+        if: steps.uv.outputs.cache-hit != 'true'
         uses: ./.github/actions/apt-install
         with:
-          packages: >-
-            ${{ env.APT_RUNTIME }} ${{ env.APT_LIVE }}
-            ${{ steps.uv.outputs.cache-hit != 'true' && env.APT_BUILD || '' }}
+          packages: ${{ env.APT_BUILD }}
+      - name: System packages (the bridge's run time, the live job's)
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_RUNTIME }} ${{ env.APT_LIVE }}
       - name: Sync (every group, against the lock)
         run: uv sync --locked
       - name: Hugging Face cache (emotions library, YuNet model, phonon model)
