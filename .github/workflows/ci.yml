@@ -32,17 +32,24 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Upstream reachy_mini on Linux: PyGObject is sdist-only in the locked range and builds
-  # against these headers; GStreamer comes from the system (the introspection data, the
-  # base/good/bad plugin sets — Ubuntu 24.04's bad set lacks webrtcdsp, so the daemon
-  # runs without software AEC (docs/guides/linux.md) — the PulseAudio plugin). The live job adds PulseAudio itself and Mesa's EGL/OSMesa for the offscreen
-  # camera render.
-  APT_BASE: >-
-    libgirepository1.0-dev libcairo2-dev pkg-config
+  # Linux only, in three lists, each job installing only what it uses (specs/testing/ci.md,
+  # "System packages"), through the apt-install action's cache of .deb files.
+  # What the bridge loads at run time — the fast tier and the live jobs: PyGObject's and
+  # pycairo's shared libraries with GLib's introspection data (upstream reachy_mini imports
+  # gi), and the system GStreamer (the introspection data, the base/good/bad plugin sets —
+  # Ubuntu 24.04's bad set lacks webrtcdsp, so the daemon runs without software AEC
+  # (docs/guides/linux.md) — the PulseAudio plugin). The fast tier runs GStreamer too: the
+  # sound-file duration, the discarded-output sink, upstream's audio device lookup.
+  APT_RUNTIME: >-
+    libgirepository-1.0-1 gir1.2-glib-2.0 libcairo2
     gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0
     gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
     gstreamer1.0-pulseaudio gstreamer1.0-tools
-  # The live job adds PulseAudio itself, the ICE library the daemon's WebRTC server needs
+  # What the sdist-only packages build with, needed only when the uv cache misses: PyGObject
+  # and pycairo against the girepository and cairo headers.
+  APT_BUILD: >-
+    libgirepository1.0-dev libcairo2-dev pkg-config
+  # The live jobs add PulseAudio itself, the ICE library the daemon's WebRTC server needs
   # (the Rust webrtc plugin itself has no Ubuntu package: upstream's composite action
   # below installs a prebuilt, checksum-pinned libgstrswebrtc.so), and Mesa's EGL/OSMesa
   # for the offscreen camera render.
@@ -50,6 +57,15 @@ env:
     pulseaudio pulseaudio-utils
     gstreamer1.0-nice libnice10
     libegl1 libgl1-mesa-dri libosmesa6
+  # The uv cache key. The uv cache keeps, after its CI prune, only the wheels uv built itself,
+  # and the ones that cost minutes are the sdist-only PyGObject and pycairo (Linux). Keying on
+  # their locked entries instead of the whole uv.lock keeps the cache across other bumps; a
+  # new sdist-only dependency joins this pattern, or it rebuilds whenever the lock changes.
+  SOURCE_BUILDS: '^name = "(pygobject|pycairo)"'
+  # uv, pinned: a newer uv can stop reusing the wheels an older one built, and the key above
+  # would not notice, so every job would rebuild while the cache reports a hit. The version
+  # joins the key; bump it on purpose, and the next run rebuilds once.
+  UV_VERSION: 0.13.12
 
 jobs:
   check:
@@ -58,14 +74,24 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: System packages
+      - name: Cache key (the packages built from source, uv's version)
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends -o Acquire::http::Timeout=30 -o Acquire::Retries=3 $APT_BASE
+          grep -A3 -E "$SOURCE_BUILDS" uv.lock > .ci-source-builds
+          echo "uv $UV_VERSION" >> .ci-source-builds
       - uses: astral-sh/setup-uv@v7
+        id: uv
         with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
-          cache-dependency-glob: uv.lock
+          cache-dependency-glob: .ci-source-builds
+      # The static gate loads nothing from the system: it needs packages only to build the
+      # sdist-only dependencies, which a cache hit already holds.
+      - name: System packages (to build from source, on a uv cache miss)
+        if: steps.uv.outputs.cache-hit != 'true'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_BUILD }}
       - name: Sync (every group, against the lock)
         run: uv sync --locked
       - name: Lint
@@ -100,15 +126,29 @@ jobs:
           - {label: windows-2025, os: windows-2025, addopts: '-n 4'}
     steps:
       - uses: actions/checkout@v7
-      - name: System packages
-        if: runner.os == 'Linux'
+      - name: Cache key (the packages built from source, uv's version)
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends -o Acquire::http::Timeout=30 -o Acquire::Retries=3 $APT_BASE
+          grep -A3 -E "$SOURCE_BUILDS" uv.lock > .ci-source-builds
+          echo "uv $UV_VERSION" >> .ci-source-builds
       - uses: astral-sh/setup-uv@v7
+        id: uv
         with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
-          cache-dependency-glob: uv.lock
+          cache-dependency-glob: .ci-source-builds
+      # A list of its own, so the run-time list's .deb cache keeps its key whether the uv
+      # cache hits or not.
+      - name: System packages (to build from source, on a uv cache miss)
+        if: runner.os == 'Linux' && steps.uv.outputs.cache-hit != 'true'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_BUILD }}
+      - name: System packages (the bridge's run time)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_RUNTIME }}
       - name: Sync (every group, against the lock)
         run: uv sync --locked
       - name: Fast tier
@@ -133,14 +173,28 @@ jobs:
         kinematics: [analytical, placo]
     steps:
       - uses: actions/checkout@v7
-      - name: System packages
+      - name: Cache key (the packages built from source, uv's version)
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends -o Acquire::http::Timeout=30 -o Acquire::Retries=3 $APT_BASE $APT_LIVE
+          grep -A3 -E "$SOURCE_BUILDS" uv.lock > .ci-source-builds
+          echo "uv $UV_VERSION" >> .ci-source-builds
       - uses: astral-sh/setup-uv@v7
+        id: uv
         with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
-          cache-dependency-glob: uv.lock
+          cache-dependency-glob: .ci-source-builds
+      # A list of its own, so the run-time list's .deb cache keeps its key whether the uv
+      # cache hits or not.
+      - name: System packages (to build from source, on a uv cache miss)
+        if: steps.uv.outputs.cache-hit != 'true'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_BUILD }}
+      - name: System packages (the bridge's run time, the live job's)
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_RUNTIME }} ${{ env.APT_LIVE }}
       - name: Sync (every group, against the lock)
         run: uv sync --locked
       - name: Hugging Face cache (emotions library, YuNet model, phonon model)
@@ -191,14 +245,28 @@ jobs:
     # own, on upstream's default engine, so the e2e-sim entries keep their definition.
     steps:
       - uses: actions/checkout@v7
-      - name: System packages
+      - name: Cache key (the packages built from source, uv's version)
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends -o Acquire::http::Timeout=30 -o Acquire::Retries=3 $APT_BASE $APT_LIVE
+          grep -A3 -E "$SOURCE_BUILDS" uv.lock > .ci-source-builds
+          echo "uv $UV_VERSION" >> .ci-source-builds
       - uses: astral-sh/setup-uv@v7
+        id: uv
         with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
-          cache-dependency-glob: uv.lock
+          cache-dependency-glob: .ci-source-builds
+      # A list of its own, so the run-time list's .deb cache keeps its key whether the uv
+      # cache hits or not.
+      - name: System packages (to build from source, on a uv cache miss)
+        if: steps.uv.outputs.cache-hit != 'true'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_BUILD }}
+      - name: System packages (the bridge's run time, the live job's)
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.APT_RUNTIME }} ${{ env.APT_LIVE }}
       - name: Sync (every group, against the lock)
         run: uv sync --locked
       - name: Hugging Face cache (emotions library, YuNet model, phonon model)

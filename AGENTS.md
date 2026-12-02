@@ -11,6 +11,7 @@ Where things live. This is a coarse, module-level map — for the full file inve
 | Path | What's there |
 |---|---|
 | `.github/workflows/` | The CI workflow — the static gate and both test tiers on GitHub's hosted runners on every pull request and push to `main`: the fast tier on Linux (x86_64, arm64), macOS and Windows, the static gate and the live tier on Linux x86_64 (one headless sim per engine, `analytical` and `placo`, plus the audio file over a discarded output); spec: [specs/testing/ci.md](specs/testing/ci.md) |
+| `.github/actions/` | The CI's own composite action: `apt-install`, the Linux system packages installed through a weekly cache of their `.deb` files ([specs/testing/ci.md](specs/testing/ci.md) "System packages") |
 | `README.md` | The landing page — what the bridge is, its support status, install, the fake quick start, the control panel, and the links into `docs/`; its runnable quick start is executed by `tests/test_docs_examples.py` |
 | `CONTRIBUTING.md` | How the project is run today — solo development, feedback through issues, no external pull requests yet |
 | `src/reachy_mini_bridge/` | The library itself — one module per core concept (see below) |
