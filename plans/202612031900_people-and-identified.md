@@ -1,6 +1,6 @@
 # People and identified
 
-**Status:** In progress
+**Status:** Done
 
 Implements the vocabulary settled in `specs/vision/perception.md` ("The people present", "Tracks"), `specs/motion/head_tracking.md`, `specs/core/bridge.md`, `specs/core/observable.md`, `specs/core/tracing.md` and `specs/examples/control_panel.md`: the confirmed tracks in front of the robot are **people** — someone present, with a track id that lasts while they are perceived, not someone known — and the report field naming the people whose track gained a key is **`identified`**. The word **user** stays free for a later concept, an identity that persists across visits; nothing models it yet. A breaking rename with no compatibility aliases. Leaves `track_id`, `identity` and the prose about the recogniser itself as they are, and every "user" that means someone using the software (MuJoCo's user scene, a bridge user, a first-time user) untouched.
 

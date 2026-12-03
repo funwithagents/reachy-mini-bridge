@@ -2,18 +2,18 @@
 into the aim the motion loop composes (specs/motion/head_tracking.md).
 
 The tracker takes the detection loop's every observation — the faces of the frame and
-the users present — and chooses among the users whom to follow by ``track_id``: the
+the people present — and chooses among the people whom to follow by ``track_id``: the
 biggest one seen, held while they are present; one missing in view held toward their
 last position for ``TRACKING_SWITCH_S`` before switching to the biggest other one seen —
-or the one user the caller pinned, followed alone. Whether someone is still there is the
-tracks' rule, not the tracker's: the followed user leaving the users present is the
+or the one person the caller pinned, followed alone. Whether someone is still there is the
+tracks' rule, not the tracker's: the followed person leaving the people present is the
 loss. It turns the followed face into a look-at head pose with upstream's geometry — the face's pixel through a camera model,
 rotated into the world by the head pose its frame was taken from (or the rest pose, for
 a camera that does not turn with the head) — and hands that aim to the motion loop's
 gaze layer, which eases, fades and composes it. That pose is the report's own when the
 source knows it; otherwise the robot's reported pose at the observation's time minus a
 delay the tracker estimates online, from how the face's world direction holds still
-while the head turns. It never touches the robot; once the followed user has left and nobody
+while the head turns. It never touches the robot; once the followed person has left and nobody
 else is there to follow, it withdraws the aim and the robot idles in full.
 While it follows a face the aim also carries a posture toward the person — the head's
 roll mirroring theirs, a lean toward them, a retreat from someone too close — filtered
@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
     from .config import SimCameraSettings
-    from .face_detection import Face, FaceReport, User, UsersReport
+    from .face_detection import Face, FaceReport, PeopleReport, Person
     from .observable import Observable
     from .robot import AnyReachyMini
 
@@ -85,11 +85,11 @@ _logger = logging.getLogger(__name__)
 # The tracker's timing (specs/motion/head_tracking.md "Easing, loss, focus"). Module constants,
 # read at run time so tests can shorten them.
 # Whom the head follows (specs/motion/head_tracking.md "Whom the head follows"): a followed
-# user missing in view this long (`User.missing_s`, the tracks' clock) is replaced by the
-# biggest user seen at least this tall (a fraction of the frame's height — about
+# person missing in view this long (`Person.missing_s`, the tracks' clock) is replaced by the
+# biggest person seen at least this tall (a fraction of the frame's height — about
 # upstream's acquisition gate, 0.3 % of a 16:9 frame's area for a square face). The
-# loss is the followed user leaving the users present (specs/vision/user_perception.md
-# "The users present").
+# loss is the followed person leaving the people present (specs/vision/perception.md
+# "The people present").
 TRACKING_SWITCH_S = 1.0
 TRACKING_MIN_SIZE = 0.07
 # The online delay estimate (specs/motion/head_tracking.md "The aim"): the delay L between an
@@ -190,7 +190,7 @@ def face_camera_point(
     face: Face, camera: CameraModel, box_height_m: float
 ) -> npt.NDArray[np.float64] | None:
     """Where ``face`` is in the camera's frame (x right, y down, z forward), in metres
-    (specs/vision/user_perception.md "The face report"): its pixel undistorted into a ray
+    (specs/vision/perception.md "The face report"): its pixel undistorted into a ray
     of ``camera``, at the depth the pinhole's similar triangles give a box
     ``box_height_m`` tall that spans the face's ``size`` of the model's frame height.
     ``None`` for a face without a size. The face's ``distance_m`` is this point's norm;
@@ -266,7 +266,7 @@ def world_direction(
     ``head_pose`` — the pose the frame was taken from — as a unit vector: the pixel
     undistorted into a ray of the camera and rotated by the head-to-camera transform and
     the head's rotation, the ray upstream's ``look_at_image_pose`` aims along
-    (specs/vision/user_perception.md "Tracks": a track's anchor in the world)."""
+    (specs/vision/perception.md "Tracks": a track's anchor in the world)."""
     x_n, y_n = undistort_points(u, v, camera.K, camera.D)
     rotation = (np.asarray(head_pose) @ default_head_to_camera_transform())[:3, :3]
     ray = rotation @ np.array([x_n, y_n, 1.0])
@@ -290,7 +290,7 @@ def expected_pixel(
 
 def in_frame(pixel: tuple[float, float], size: tuple[int, int]) -> bool:
     """Whether ``pixel`` lies on a frame of ``size`` (width, height): the in-view rule of
-    specs/vision/user_perception.md "Tracks". A face is detected until about its centre
+    specs/vision/perception.md "Tracks". A face is detected until about its centre
     reaches the edge, so a departing person's last sighting lies inside and counts; a
     face the head turned away from projects far outside and does not."""
     u, v = pixel
@@ -306,7 +306,7 @@ type FramePose = Callable[
 @dataclass(frozen=True)
 class TrackGeometry:
     """The detection loop's anchor of its tracks in the world
-    (specs/vision/user_perception.md "Tracks"): the head tracker's camera model and its
+    (specs/vision/perception.md "Tracks"): the head tracker's camera model and its
     rule for the head pose a frame was taken from — ``frame_pose(ts, head_pose)``,
     :func:`frame_head_pose` with the tracker's history and delay — handed to the loop
     by the bridge (:meth:`HeadTracker.track_geometry`). Pixels are the frame's own, of
@@ -425,8 +425,8 @@ class HeadTracker:
     its gaze command. A report's ``ts`` is its frame's time on this process's monotonic
     clock (specs/vision/camera.md). ``focus`` is the caller's, handed over with every aim.
     :meth:`observe` is fed every observation of the detection loop — its face report
-    and the users report built from it — and every clearing of the tracks (no faces,
-    the users gone) while :meth:`start` has it running; its state is published on
+    and the people report built from it — and every clearing of the tracks (no faces,
+    the people gone) while :meth:`start` has it running; its state is published on
     ``report`` when one is given.
     """
 
@@ -515,9 +515,9 @@ class HeadTracker:
     def pin(self, track_id: int | None) -> None:
         """Follow ``track_id`` alone, or return to the automatic target with ``None``
         (specs/motion/head_tracking.md "A pinned face"). A pin takes the follow at once:
-        from another user, the pinned one is followed from now — the previous aim stands
+        from another person, the pinned one is followed from now — the previous aim stands
         until their first sighting; from nobody, the tracker watches until they show.
-        ``None`` keeps the user followed. Published while running."""
+        ``None`` keeps the person followed. Published while running."""
         self._pinned = track_id
         if track_id is not None and self._following not in (None, track_id):
             self._following = track_id
@@ -525,30 +525,30 @@ class HeadTracker:
         if self._active:
             self._publish()
 
-    def observe(self, report: FaceReport | None, users: UsersReport) -> None:
-        """One observation of the detection loop — its face report and the users
+    def observe(self, report: FaceReport | None, people: PeopleReport) -> None:
+        """One observation of the detection loop — its face report and the people
         present after it — or a clearing of the tracks (``report`` ``None``): choose
-        whom to follow among the users (specs/motion/head_tracking.md "Whom the head
-        follows") and aim their face — or hold the previous aim while the followed user
+        whom to follow among the people (specs/motion/head_tracking.md "Whom the head
+        follows") and aim their face — or hold the previous aim while the followed person
         is present but not seen, switch once they have been missing in view
-        ``TRACKING_SWITCH_S``, and lose them when they leave the users present. While a
-        user is pinned, only that user is followed: no switch, no size gate ("A pinned
+        ``TRACKING_SWITCH_S``, and lose them when they leave the people present. While a
+        person is pinned, only that person is followed: no switch, no size gate ("A pinned
         face")."""
         now = time.perf_counter()
-        present = {user.track_id: user for user in users.users}
+        present = {person.track_id: person for person in people.people}
         seen = {} if report is None else {f.track_id: f for f in report.faces}
         lost = False
         face: Face | None = None
         if self._following is not None:
-            user = present.get(self._following)
-            if user is None:  # they left: the tracks dropped them
+            person = present.get(self._following)
+            if person is None:  # they left: the tracks dropped them
                 self._following = None
                 self._reset_posture()
                 lost = True
             else:
-                face = seen.get(user.track_id)
+                face = seen.get(person.track_id)
                 if face is None:
-                    if self._pinned is None and user.missing_s >= TRACKING_SWITCH_S:
+                    if self._pinned is None and person.missing_s >= TRACKING_SWITCH_S:
                         face = self._biggest(present, seen)
                     if face is None:
                         return  # the previous aim stands: the head holds toward them
@@ -623,18 +623,18 @@ class HeadTracker:
         self._posture_at = None
 
     def _acquirable(
-        self, present: dict[int, User], seen: dict[int, Face]
+        self, present: dict[int, Person], seen: dict[int, Face]
     ) -> Face | None:
-        """The face to follow when following nobody: the pinned user's, whatever its
-        size, while a user is pinned and seen; the biggest eligible one otherwise."""
+        """The face to follow when following nobody: the pinned person's, whatever its
+        size, while a person is pinned and seen; the biggest eligible one otherwise."""
         if self._pinned is None:
             return self._biggest(present, seen)
         return seen.get(self._pinned) if self._pinned in present else None
 
     @staticmethod
-    def _biggest(present: dict[int, User], seen: dict[int, Face]) -> Face | None:
-        """The largest face at least ``TRACKING_MIN_SIZE`` tall among the users seen on
-        this observation, or ``None``: a face not yet confirmed as a user is not
+    def _biggest(present: dict[int, Person], seen: dict[int, Face]) -> Face | None:
+        """The largest face at least ``TRACKING_MIN_SIZE`` tall among the people seen on
+        this observation, or ``None``: a face not yet confirmed as a person is not
         followed."""
         eligible = [
             f

@@ -1,5 +1,5 @@
 """E2E tier — the camera feed and the faces report over a live daemon
-(specs/vision/camera.md, specs/vision/user_perception.md, specs/testing/sim_scene.md "A pool
+(specs/vision/camera.md, specs/vision/perception.md, specs/testing/sim_scene.md "A pool
 of portraits"): a live frame at a live rate, and `bridge.faces` reporting the test scene's
 portraits through the real detector — someone appearing and leaving, two side by side.
 
@@ -28,8 +28,8 @@ import pytest
 from reachy_mini_bridge.face_detection import (
     FACE_ABSENT_S,
     FaceReport,
-    UserDeparture,
-    UsersReport,
+    PeopleReport,
+    PersonDeparture,
 )
 from reachy_mini_bridge.testing import LiveBridge
 from reachy_mini_bridge.testing.gaze import (
@@ -77,7 +77,7 @@ def test_camera_frame_delivers_a_frame(
 
 @pytest.mark.requires("props:face")
 def test_detection_runs_on_the_live_camera(live_bridge: LiveBridge) -> None:
-    """specs/vision/user_perception.md: the configured detector (`yunet`) runs on the
+    """specs/vision/perception.md: the configured detector (`yunet`) runs on the
     live camera's frames — the report is active and advances at the loop's rate, with
     nobody in view. Gated on `faces` like every detection test: the sim's view holds only
     the portraits a test spawns, where a robot's holds whoever stands in front of it."""
@@ -113,7 +113,7 @@ def test_detection_runs_on_the_live_camera(live_bridge: LiveBridge) -> None:
 def test_faces_report_someone_appearing_and_leaving(
     live_bridge: LiveBridge, face_scene: SimSceneClient
 ) -> None:
-    """specs/vision/user_perception.md "The report is an observable": a subscriber of
+    """specs/vision/perception.md "The report is an observable": a subscriber of
     `bridge.faces.changes()` is woken with one face when the portrait is shown, and with
     none once it has been hidden past the absence window. Tracking stays off for the
     test (the head stays out of it); the detection loop runs the configured `yunet`
@@ -181,22 +181,22 @@ def test_faces_report_two_portraits_spawned_side_by_side(
 
 
 @pytest.mark.requires("props:face")
-def test_users_report_someone_arriving_and_leaving(
+def test_people_report_someone_arriving_and_leaving(
     live_bridge: LiveBridge, face_scene: SimSceneClient
 ) -> None:
-    """specs/vision/user_perception.md "The users present": a subscriber of
-    `bridge.users.changes(every=True)` reads the portrait arriving once its track is
+    """specs/vision/perception.md "The people present": a subscriber of
+    `bridge.people.changes(every=True)` reads the portrait arriving once its track is
     confirmed, then leaving with the reason "left" once the camera, still looking at
     where it was, has missed it for the miss window. Tracking stays off."""
     bridge, _caps = live_bridge
 
-    async def scenario() -> list[UsersReport]:
+    async def scenario() -> list[PeopleReport]:
         await bridge.set_motors_state("enabled")
         await bridge.set_face_detection(True)
-        woken: list[UsersReport] = []
+        woken: list[PeopleReport] = []
 
         async def subscribe() -> None:
-            async for report in bridge.users.changes(every=True):
+            async for report in bridge.people.changes(every=True):
                 woken.append(report)
 
         subscriber = asyncio.create_task(subscribe())
@@ -217,7 +217,7 @@ def test_users_report_someone_arriving_and_leaving(
         return [r for r in woken if r.arrived or r.left]
 
     changes = live_bridge.run(scenario())
-    print(f"\n[e2e] users changes: {[(r.arrived, r.left) for r in changes]}")
+    print(f"\n[e2e] people changes: {[(r.arrived, r.left) for r in changes]}")
     assert len(changes) == 2, "one arrival and one departure, nothing else"
     (arrived,), departure = changes[0].arrived, changes[1].left
-    assert departure == (UserDeparture(arrived, "left"),)
+    assert departure == (PersonDeparture(arrived, "left"),)

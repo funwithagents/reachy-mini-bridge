@@ -7,7 +7,7 @@ tests:
 
 # Observable (`observable.py`)
 
-**Status:** Updated
+**Status:** Implemented
 
 ## Purpose
 

@@ -112,7 +112,7 @@ FACE_MARKER_THICKNESS_M = 0.01
 FOLLOWED_RGBA = (0.2, 0.9, 0.3, 0.6)
 FACE_RGBA = (1.0, 0.85, 0.2, 0.6)
 FACE_MARKERS_STALE_S = 0.5
-# The physical height a detected face's box is taken to have is user perception's
+# The physical height a detected face's box is taken to have is perception's
 # (FACE_BOX_HEIGHT_M, re-exported here): the same ratio that gives Face.distance_m, so a
 # marker sits where the report says the face is (specs/daemon/sim_displays.md "From a face
 # to a marker"). The test scene's portraits are life size against it.

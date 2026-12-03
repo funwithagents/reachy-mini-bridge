@@ -29,8 +29,8 @@ from app_setup.secrets import SecretStore
 from examples.control_panel.controller import (
     FACE_MARKER_RGB,
     ControlPanelController,
+    describe_people_change,
     describe_tracking_change,
-    describe_users_change,
     draw_faces,
 )
 from examples.control_panel.session import RobotSession
@@ -38,10 +38,10 @@ from reachy_mini_bridge import (
     BridgeError,
     HeadTrackingReport,
     MotorsNotEnabledError,
+    PeopleReport,
+    PersonDeparture,
     PixelFace,
     ReachyMiniConfig,
-    UserDeparture,
-    UsersReport,
 )
 from reachy_mini_bridge.config import (
     FaceDetectionSettings,
@@ -66,7 +66,7 @@ class _SlowSynth:
 
 
 class _Scene:
-    """The fake's stand-in for a person (specs/vision/user_perception.md "`fake` backend
+    """The fake's stand-in for a person (specs/vision/perception.md "`fake` backend
     support"): a stub detector's faces on the fake's 64x48 frame, shown and hidden."""
 
     def __init__(self) -> None:
@@ -362,8 +362,8 @@ def test_the_page_builds_over_a_session_and_its_ticks_read_the_state(
         build_page,
         refresh,
         refresh_camera,
+        refresh_people,
         refresh_session,
-        refresh_users,
     )
 
     scene = _Scene()
@@ -399,9 +399,9 @@ def test_the_page_builds_over_a_session_and_its_ticks_read_the_state(
         assert frame[40, 0, 2] > frame[40, -1, 2]
         marked_cols = np.nonzero((frame == FACE_MARKER_RGB).all(axis=2))[1]
         assert marked_cols.size and marked_cols.max() < 32
-        _wait_until(lambda: controller.users_view().track_id == tid, timeout=5)
-        users_text, head_text, events_text = refresh_users(controller)
-        assert f"| **#{tid}** ● | yes | yes |" in users_text
+        _wait_until(lambda: controller.people_view().track_id == tid, timeout=5)
+        people_text, head_text, events_text = refresh_people(controller)
+        assert f"| **#{tid}** ● | yes | yes |" in people_text
         assert head_text == f"### Head tracking: following #{tid}"
         assert f"#{tid} arrived" in events_text
 
@@ -698,7 +698,7 @@ def test_the_page_puts_robot_first_opens_on_setup_and_ticks_without_a_session(
         build_page,
         refresh_session,
         refresh_session_camera,
-        refresh_session_users,
+        refresh_session_people,
         session_markdown,
     )
 
@@ -717,7 +717,7 @@ def test_the_page_puts_robot_first_opens_on_setup_and_ticks_without_a_session(
     assert "setup" in selected and "robot" not in selected
     assert refresh_session(session, [])[0] == NO_SESSION
     assert refresh_session_camera(session, [])[0] is None
-    assert refresh_session_users(session)[0] == NO_SESSION
+    assert refresh_session_people(session)[0] == NO_SESSION
     assert "press Start" in session_markdown(session)
 
 
@@ -1065,42 +1065,46 @@ def test_describe_tracking_change_names_each_transition() -> None:
     assert describe_tracking_change(on_3, on_3) == []
 
 
-def test_describe_users_change_names_arrivals_and_departures() -> None:
-    idle = UsersReport.inactive()
-    started = UsersReport(users=(), arrived=(), left=(), ts=1.0, active=True)
-    swap = UsersReport(
-        users=(),
+def test_describe_people_change_names_arrivals_and_departures() -> None:
+    idle = PeopleReport.inactive()
+    started = PeopleReport(people=(), arrived=(), left=(), ts=1.0, active=True)
+    swap = PeopleReport(
+        people=(),
         arrived=(5,),
-        left=(UserDeparture(3, "left"),),
+        left=(PersonDeparture(3, "left"),),
         ts=2.0,
         active=True,
     )
-    stopped = UsersReport(
-        users=(), arrived=(), left=(UserDeparture(5, "stopped"),), ts=0.0, active=False
+    stopped = PeopleReport(
+        people=(),
+        arrived=(),
+        left=(PersonDeparture(5, "stopped"),),
+        ts=0.0,
+        active=False,
     )
-    assert describe_users_change(idle, started) == ["detection on"]
-    assert describe_users_change(started, swap) == ["#5 arrived", "#3 left (left)"]
-    assert describe_users_change(swap, stopped) == [
+    assert describe_people_change(idle, started) == ["detection on"]
+    assert describe_people_change(started, swap) == ["#5 arrived", "#3 left (left)"]
+    assert describe_people_change(swap, stopped) == [
         "#5 left (stopped)",
         "detection off",
     ]
 
 
-def test_the_users_view_and_the_tracking_events_follow_a_face() -> None:
-    """A stub face arrives, the head engages it, and a stop lets it go: the users view
+def test_the_people_view_and_the_tracking_events_follow_a_face() -> None:
+    """A stub face arrives, the head engages it, and a stop lets it go: the people view
     shows it present and followed, the events record each step by its track id
     (specs/examples/control_panel.md "The tracking events")."""
     scene = _Scene()
     with ControlPanelController(_faces_config(scene)) as controller:
-        view = controller.users_view()
+        view = controller.people_view()
         assert view.tracking and view.track_id is None
         scene.show(0.2, 0.0)
-        _wait_until(lambda: controller.users_view().track_id is not None, timeout=5)
-        view = controller.users_view()
+        _wait_until(lambda: controller.people_view().track_id is not None, timeout=5)
+        view = controller.people_view()
         assert view.active and view.attention == "engaged"
-        (user,) = view.users
-        assert user.track_id == view.track_id and user.seen and user.in_view
-        tid = user.track_id
+        (person,) = view.people
+        assert person.track_id == view.track_id and person.seen and person.in_view
+        tid = person.track_id
         _wait_until(lambda: f"head follows #{tid}" in "\n".join(_events(controller)))
         assert any(line.endswith(f"#{tid} arrived") for line in _events(controller))
 
@@ -1110,8 +1114,8 @@ def test_the_users_view_and_the_tracking_events_follow_a_face() -> None:
         events = _events(controller)
         assert any(line.endswith("tracking off") for line in events)
         assert any(line.endswith(f"#{tid} left (stopped)") for line in events)
-        view = controller.users_view()
-        assert (view.active, view.users, view.tracking) == (False, (), False)
+        view = controller.people_view()
+        assert (view.active, view.people, view.tracking) == (False, (), False)
         # newest first, each line stamped to the millisecond
         assert events[0].endswith("detection off")
         assert all(line[8] == "." and line[12:14] == "  " for line in events)
@@ -1121,15 +1125,15 @@ def _events(controller: ControlPanelController) -> list[str]:
     return controller.tracking_events()
 
 
-def test_the_users_table_marks_the_followed_user_and_who_is_out_of_view() -> None:
+def test_the_people_table_marks_the_followed_person_and_who_is_out_of_view() -> None:
     pytest.importorskip("gradio")
-    from examples.control_panel.app import head_tracking_markdown, users_markdown
-    from examples.control_panel.controller import UsersView
-    from reachy_mini_bridge import Face, User
+    from examples.control_panel.app import head_tracking_markdown, people_markdown
+    from examples.control_panel.controller import PeopleView
+    from reachy_mini_bridge import Face, Person
 
-    def user(track_id: int, *, in_view: bool, missing_s: float = 0.0) -> User:
+    def person(track_id: int, *, in_view: bool, missing_s: float = 0.0) -> Person:
         face = Face(x=0.1, y=-0.2, roll=None, size=0.3, track_id=track_id)
-        return User(
+        return Person(
             track_id=track_id,
             seen=in_view and not missing_s,
             in_view=in_view,
@@ -1139,34 +1143,34 @@ def test_the_users_table_marks_the_followed_user_and_who_is_out_of_view() -> Non
             face=face,
         )
 
-    view = UsersView(
+    view = PeopleView(
         active=True,
-        users=(user(3, in_view=False), user(4, in_view=True, missing_s=0.6)),
+        people=(person(3, in_view=False), person(4, in_view=True, missing_s=0.6)),
         tracking=True,
         focus=False,
         attention="engaged",
         track_id=3,
         pinned_track_id=None,
     )
-    table = users_markdown(view)
+    table = people_markdown(view)
     rows = [line for line in table.splitlines() if line.startswith("| **#")]
     assert rows[0].startswith("| **#3** ● | **no** | **no** | — |")
     assert rows[1].startswith("| **#4** | **no** | yes | 0.6 s | (+0.10, -0.20) |")
 
-    lost = UsersView(
+    lost = PeopleView(
         active=True,
-        users=(),
+        people=(),
         tracking=True,
         focus=True,
         attention="watching",
         track_id=None,
         pinned_track_id=3,
     )
-    assert users_markdown(lost) == "nobody present"
-    off = UsersView(False, (), False, False, None, None, None)
-    assert users_markdown(off) == "— (no detector is looking)"
+    assert people_markdown(lost) == "nobody present"
+    off = PeopleView(False, (), False, False, None, None, None)
+    assert people_markdown(off) == "— (no detector is looking)"
 
-    # the head tracking: whom it follows and that user's state, a lost pin, off
+    # the head tracking: whom it follows and that person's state, a lost pin, off
     assert head_tracking_markdown(view) == "### Head tracking: following #3"
     assert head_tracking_markdown(lost) == (
         "### Head tracking: following nobody (watching, pinned #3 lost) · focus"

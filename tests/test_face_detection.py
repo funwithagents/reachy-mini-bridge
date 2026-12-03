@@ -1,4 +1,4 @@
-"""Functional tests for the detection loop (specs/vision/user_perception.md) on the fake.
+"""Functional tests for the detection loop (specs/vision/perception.md) on the fake.
 
 The loop runs unchanged at real time, with its timing shortened: polls at 20 Hz, a
 drop published after 0.15 s. A test drives a stub detector's scene over the fake's camera
@@ -30,9 +30,9 @@ from reachy_mini_bridge.errors import BridgeError
 from reachy_mini_bridge.face_detection import (
     FaceDetection,
     FaceReport,
+    PeopleReport,
+    PersonDeparture,
     PixelFace,
-    UserDeparture,
-    UsersReport,
     check_face_detector_factory,
     report_from_pixels,
 )
@@ -61,7 +61,7 @@ class _Loop:
         self.observed: list[FaceReport] = []
         self.cleared = 0  # clearings of the tracks the observer heard
 
-    def hear(self, report: FaceReport | None, users: UsersReport) -> None:
+    def hear(self, report: FaceReport | None, people: PeopleReport) -> None:
         if report is None:
             self.cleared += 1
         else:
@@ -118,7 +118,7 @@ def test_the_loop_publishes_active_then_a_face_appearing_once(
 
 
 def test_a_run_never_detects_on_a_frame_from_before_it_started() -> None:
-    """specs/vision/user_perception.md "Tracks": the feed's newest frame when detection
+    """specs/vision/perception.md "Tracks": the feed's newest frame when detection
     switches on may show a scene that is gone (a person who just left), and a track
     seeded on it would draw the head there. The run's first observation is a frame that
     arrived after it started."""
@@ -287,7 +287,7 @@ def _face(
 def test_the_factory_check_refuses_only_what_is_not_callable() -> None:
     """Registration checks the callable alone and builds nothing; a factory that raises,
     or returns something without `detect`, fails the loop's start instead
-    (specs/vision/user_perception.md "Building the detector")."""
+    (specs/vision/perception.md "Building the detector")."""
     with pytest.raises(ValueError, match="zero-argument callable.*got int"):
         check_face_detector_factory(42)
 
@@ -359,7 +359,7 @@ def test_report_from_pixels_normalises_into_the_trackers_coordinates() -> None:
 
 
 def test_report_from_pixels_orders_by_track_id_and_carries_the_frame() -> None:
-    """specs/vision/user_perception.md "The face report": the faces in track_id order,
+    """specs/vision/perception.md "The face report": the faces in track_id order,
     whatever order the detector returned them in, each with its id and pixel box; the
     report holds the frame itself (its id delegating to it), its time and pose."""
     pose = np.eye(4)
@@ -395,7 +395,7 @@ def test_a_fitted_orientation_is_preferred_over_the_eye_line() -> None:
     assert (face.roll, face.pitch, face.yaw) == (0.1, -0.2, 0.3)
 
 
-# --- tracks (specs/vision/user_perception.md "Tracks": no smoothing, no face singled out) ------
+# --- tracks (specs/vision/perception.md "Tracks": no smoothing, no face singled out) ------
 
 
 def _counter() -> Callable[[], int]:
@@ -531,7 +531,7 @@ def test_a_face_back_from_a_miss_takes_its_own_track_beside_a_fresh_one() -> Non
     assert tracks.update([_face(14, 24), _face(40, 24)], size) == [1, 2]
 
 
-# --- tracks anchored in the world (specs/vision/user_perception.md "Tracks") ---------------
+# --- tracks anchored in the world (specs/vision/perception.md "Tracks") ---------------
 
 
 class _Shift:
@@ -605,7 +605,7 @@ def test_a_track_unseen_past_the_net_is_dropped_whatever_the_view(
 
 
 def test_a_face_that_may_not_open_a_track_only_continues_one() -> None:
-    """The range's exit margin (specs/vision/user_perception.md "The range"): a face told
+    """The range's exit margin (specs/vision/perception.md "The range"): a face told
     not to open a track gets none on its own, and continues the track of someone
     already there."""
     tracks = fd._FaceTracks(_counter())
@@ -638,8 +638,8 @@ class _CustomLoop(_Loop):
         self.feed = feed
         self.scene = scene
         self.detection = detection
-        self.users: Observable[UsersReport] = Observable(UsersReport.inactive())
-        self.users_woken: list[UsersReport] = []
+        self.people: Observable[PeopleReport] = Observable(PeopleReport.inactive())
+        self.people_woken: list[PeopleReport] = []
 
 
 POSE = np.eye(4)
@@ -657,30 +657,30 @@ async def _running_custom(
     robot = FakeReachyMini()
     feed = CameraFeed(frame_reader(robot), lambda _t: POSE.copy())
     faces: Observable[FaceReport] = Observable(FaceReport.inactive("custom"))
-    users: Observable[UsersReport] = Observable(UsersReport.inactive(), history=64)
+    people: Observable[PeopleReport] = Observable(PeopleReport.inactive(), history=64)
     detection = FaceDetection(
         detector="custom",
         faces=faces,
-        users=users,
+        people=people,
         on_observation=None,
         feed=feed,
         detector_factory=scene.factory if factory is None else factory,
         target_fps=target_fps,
     )
     loop = _CustomLoop(robot, faces, feed, scene, detection)
-    loop.users = users
+    loop.people = people
     detection._on_observation = loop.hear
 
     async def subscribe() -> None:
         async for report in faces.changes():
             loop.woken.append(report)
 
-    async def subscribe_users() -> None:
-        async for report in users.changes(every=True):
-            loop.users_woken.append(report)
+    async def subscribe_people() -> None:
+        async for report in people.changes(every=True):
+            loop.people_woken.append(report)
 
     subscriber = asyncio.create_task(subscribe())
-    users_subscriber = asyncio.create_task(subscribe_users())
+    people_subscriber = asyncio.create_task(subscribe_people())
     await asyncio.sleep(0)
     await feed.start()
     if start:
@@ -692,7 +692,7 @@ async def _running_custom(
         await feed.stop()
         await asyncio.sleep(0)
         subscriber.cancel()
-        users_subscriber.cancel()
+        people_subscriber.cancel()
 
 
 async def _heard(loop: _Loop) -> None:
@@ -778,7 +778,9 @@ def test_a_detector_raising_on_every_frame_reads_inactive_then_recovers(
 
     async def run() -> tuple[FaceReport, int, bool, list[bool]]:
         async with _running_custom(scene) as loop:
-            await _wait_for(lambda: bool(loop.users.value.users))  # a user, confirmed
+            await _wait_for(
+                lambda: bool(loop.people.value.people)
+            )  # a person, confirmed
             await _heard(loop)
             loop.woken.clear()
             scene.raises = True
@@ -797,7 +799,7 @@ def test_a_detector_raising_on_every_frame_reads_inactive_then_recovers(
 
     down, cleared, up, woken = _run(run)
     assert down == FaceReport.inactive("custom")  # no stale face survives the outage
-    assert cleared == 1  # the observer heard its user leave (the tracker's loss)
+    assert cleared == 1  # the observer heard its person leave (the tracker's loss)
     assert up is True
     assert woken == [False, True]
 
@@ -929,7 +931,7 @@ def test_the_shipped_detector_is_resolved_by_name(
     assert report.faces[0].size == pytest.approx(12 / 48)
 
 
-# --- the cost knobs and the detector's release (specs/vision/user_perception.md "The detection
+# --- the cost knobs and the detector's release (specs/vision/perception.md "The detection
 # loop") -------------------------------------------------------------------------------------
 
 
@@ -1159,7 +1161,7 @@ def test_invalid_replacement_is_released_before_a_valid_detector_runs(
 
 def test_overlapping_starts_build_one_detector_and_run_one_loop() -> None:
     """Two starts released together: one factory call, one loop, the one detector
-    closed at stop (specs/vision/user_perception.md "Lifecycle")."""
+    closed at stop (specs/vision/perception.md "Lifecycle")."""
     scene = _Scene([_face(30, 24)])
     entered, release = threading.Event(), threading.Event()
     built: list[_ClosingDetector] = []
@@ -1220,7 +1222,7 @@ def test_a_stop_during_a_start_stops_the_loop_it_built() -> None:
 
 
 # --- the faces in view: published on the set of track ids ---------------------------------
-# (specs/vision/user_perception.md "The report is an observable")
+# (specs/vision/perception.md "The report is an observable")
 
 
 def test_someone_replacing_someone_at_the_same_count_wakes_the_faces(
@@ -1246,11 +1248,11 @@ def test_someone_replacing_someone_at_the_same_count_wakes_the_faces(
     assert all(ids == (2,) for ids in woken)
 
 
-# --- the users present (specs/vision/user_perception.md "The users present") -----------
+# --- the people present (specs/vision/perception.md "The people present") -----------
 
 
 class _Presence:
-    """The tracks and the users present, driven observation by observation — every
+    """The tracks and the people present, driven observation by observation — every
     ``dt`` seconds of frame time, an eighth by default (exact in binary, so the
     confirmation time is crossed on a known sighting) — with the reports that are
     changes collected."""
@@ -1261,30 +1263,30 @@ class _Presence:
         self.tracks = fd._FaceTracks(
             _counter(), min_misses=3, lost_s=0.5, geometry=geometry
         )
-        self.users = fd._Users()
+        self.people = fd._People()
         self.ts = 0.0
-        self.changes: list[UsersReport] = []
+        self.changes: list[PeopleReport] = []
 
-    def see(self, *faces: PixelFace, dt: float = 0.125) -> UsersReport:
+    def see(self, *faces: PixelFace, dt: float = 0.125) -> PeopleReport:
         self.ts += dt
         size = (WIDTH, HEIGHT)
         ids = self.tracks.update(list(faces), size, ts=self.ts)
         report = report_from_pixels(faces, size, _frame(self.ts), ids)
-        users, changed = self.users.observe(report, self.tracks)
+        people, changed = self.people.observe(report, self.tracks)
         if changed:
-            self.changes.append(users)
-        return users
+            self.changes.append(people)
+        return people
 
 
 def test_a_person_arrives_once_seen_three_times_over_the_confirmation_time() -> None:
     presence = _Presence()
     face = _face(30, 24)
     for _ in range(3):
-        assert presence.see(face).users == ()  # 3 sightings over 0.25 s: not yet
+        assert presence.see(face).people == ()  # 3 sightings over 0.25 s: not yet
     report = presence.see(face)  # 0.375 s after the first
     assert report.arrived == (1,)
-    assert [p.track_id for p in report.users] == [1]
-    assert report.users[0].seen and report.users[0].in_view
+    assert [p.track_id for p in report.people] == [1]
+    assert report.people[0].seen and report.people[0].in_view
     for _ in range(5):
         assert presence.see(face).arrived == ()  # an arrival is published once
     assert [r.arrived for r in presence.changes] == [(1,)]
@@ -1316,13 +1318,13 @@ def test_a_person_hidden_in_view_leaves_after_the_miss_window() -> None:
         presence.see(face)
     for k in range(1, 4):
         report = presence.see()
-        assert [p.track_id for p in report.users] == [1]  # held through its misses
-        user = report.users[0]
-        assert not user.seen and user.in_view
-        assert user.missing_s == pytest.approx(0.125 * k)  # missing in view, timed
+        assert [p.track_id for p in report.people] == [1]  # held through its misses
+        person = report.people[0]
+        assert not person.seen and person.in_view
+        assert person.missing_s == pytest.approx(0.125 * k)  # missing in view, timed
     report = presence.see()  # one miss past the window
-    assert report.left == (UserDeparture(1, "left"),)
-    assert report.users == ()
+    assert report.left == (PersonDeparture(1, "left"),)
+    assert report.people == ()
 
 
 def test_someone_replacing_someone_is_one_departure_and_one_arrival() -> None:
@@ -1335,7 +1337,7 @@ def test_someone_replacing_someone_is_one_departure_and_one_arrival() -> None:
     # their fourth miss: the same observation, one report.
     assert [(r.arrived, r.left) for r in presence.changes] == [
         ((1,), ()),
-        ((2,), (UserDeparture(1, "left"),)),
+        ((2,), (PersonDeparture(1, "left"),)),
     ]
 
 
@@ -1352,14 +1354,14 @@ def test_a_person_out_of_view_stays_present_and_keeps_their_id() -> None:
     for _ in range(19):
         presence.see()
     report = presence.see()
-    person = report.users[0]
+    person = report.people[0]
     assert (person.track_id, person.seen, person.in_view) == (1, False, False)
     assert person.last_seen_ts == pytest.approx(0.5)
     # their track's first sighting, three observations before they were confirmed
     assert person.first_seen_ts == pytest.approx(0.125)
     geometry.shift = 0.0
     report = presence.see(face)  # the head back on them
-    assert [p.track_id for p in report.users] == [1] and report.users[0].in_view
+    assert [p.track_id for p in report.people] == [1] and report.people[0].in_view
     assert len(presence.changes) == changes
 
 
@@ -1375,22 +1377,22 @@ def test_a_person_unseen_past_the_net_leaves_as_unseen(
     presence.see(dt=1.9)
     assert presence.changes[-1].arrived == (1,)  # still present at 1.9 s
     report = presence.see(dt=0.2)
-    assert report.left == (UserDeparture(1, "unseen"),)
+    assert report.left == (PersonDeparture(1, "unseen"),)
 
 
 def test_clearing_the_tracks_lets_every_person_leave_as_stopped() -> None:
     presence = _Presence()
     for _ in range(4):
         presence.see(_face(10, 24), _face(54, 24))
-    report = presence.users.clear(9.0, active=False)
+    report = presence.people.clear(9.0, active=False)
     assert report.left == (
-        UserDeparture(1, "stopped"),
-        UserDeparture(2, "stopped"),
+        PersonDeparture(1, "stopped"),
+        PersonDeparture(2, "stopped"),
     )
-    assert (report.users, report.active) == ((), False)
+    assert (report.people, report.active) == ((), False)
 
 
-def test_the_loop_publishes_arrivals_and_departures_on_users(
+def test_the_loop_publishes_arrivals_and_departures_on_people(
     fast_frames: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Over the camera feed: active at the first observation, an arrival once confirmed,
@@ -1399,87 +1401,89 @@ def test_the_loop_publishes_arrivals_and_departures_on_users(
     monkeypatch.setattr(fd, "TRACK_LOST_S", 0.3)
     scene = _Scene()
 
-    async def run() -> tuple[list[UsersReport], UsersReport, UsersReport]:
+    async def run() -> tuple[list[PeopleReport], PeopleReport, PeopleReport]:
         async with _running_custom(scene) as loop:
-            await _wait_for(lambda: loop.users.value.active)
+            await _wait_for(lambda: loop.people.value.active)
             scene.show(-0.2)
-            await _wait_for(lambda: bool(loop.users.value.users))
+            await _wait_for(lambda: bool(loop.people.value.people))
             for x in (-0.15, -0.1, -0.05):
                 scene.show(x)  # moving: an update, no change
                 await asyncio.sleep(2 * FRAME_S)
             scene.hide()
-            await _wait_for(lambda: not loop.users.value.users)
+            await _wait_for(lambda: not loop.people.value.people)
             scene.show(0.5)
-            await _wait_for(lambda: bool(loop.users.value.users))
+            await _wait_for(lambda: bool(loop.people.value.people))
             await asyncio.sleep(0.05)
-            present = loop.users.value
+            present = loop.people.value
         await asyncio.sleep(0.05)
-        return loop.users_woken, present, loop.users.value
+        return loop.people_woken, present, loop.people.value
 
     woken, present, after = _run(run)
     assert [(r.active, r.arrived, r.left) for r in woken] == [
         (True, (), ()),
         (True, (1,), ()),
-        (True, (), (UserDeparture(1, "left"),)),
+        (True, (), (PersonDeparture(1, "left"),)),
         (True, (2,), ()),
-        (False, (), (UserDeparture(2, "stopped"),)),
+        (False, (), (PersonDeparture(2, "stopped"),)),
     ]
-    assert [p.track_id for p in present.users] == [2]
-    assert after == UsersReport(
-        users=(),
+    assert [p.track_id for p in present.people] == [2]
+    assert after == PeopleReport(
+        people=(),
         arrived=(),
-        left=(UserDeparture(2, "stopped"),),
+        left=(PersonDeparture(2, "stopped"),),
         ts=after.ts,
         active=False,
     )
 
 
-def test_a_detector_down_lets_the_users_leave_and_confirms_them_afresh(
+def test_a_detector_down_lets_the_people_leave_and_confirms_them_afresh(
     fast_frames: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(fd, "FACE_SOURCE_DOWN_S", 0.3)
     scene = _Scene([_face(30, 24)])
 
-    async def run() -> list[tuple[bool, tuple[int, ...], tuple[UserDeparture, ...]]]:
+    async def run() -> list[tuple[bool, tuple[int, ...], tuple[PersonDeparture, ...]]]:
         async with _running_custom(scene) as loop:
-            await _wait_for(lambda: bool(loop.users.value.users))
+            await _wait_for(lambda: bool(loop.people.value.people))
             scene.raises = True
-            await _wait_for(lambda: not loop.users.value.active)
+            await _wait_for(lambda: not loop.people.value.active)
             scene.raises = False
-            await _wait_for(lambda: bool(loop.users.value.users))
+            await _wait_for(lambda: bool(loop.people.value.people))
             await asyncio.sleep(0.05)
-            return [(r.active, r.arrived, r.left) for r in loop.users_woken]
+            return [(r.active, r.arrived, r.left) for r in loop.people_woken]
 
     assert _run(run) == [
         (True, (), ()),
         (True, (1,), ()),
-        (False, (), (UserDeparture(1, "stopped"),)),
+        (False, (), (PersonDeparture(1, "stopped"),)),
         (True, (), ()),
         (True, (2,), ()),  # the same face, a new track: nobody was watching
     ]
 
 
-def test_a_detector_swap_lets_the_users_leave_as_stopped(fast_frames: None) -> None:
+def test_a_detector_swap_lets_the_people_leave_as_stopped(fast_frames: None) -> None:
     first = _Scene([_face(8, 24)])
     second = _Scene([_face(56, 24)])
 
-    async def run() -> list[tuple[bool, tuple[int, ...], tuple[UserDeparture, ...]]]:
+    async def run() -> list[tuple[bool, tuple[int, ...], tuple[PersonDeparture, ...]]]:
         async with _running_custom(first) as loop:
-            await _wait_for(lambda: bool(loop.users.value.users))
+            await _wait_for(lambda: bool(loop.people.value.people))
             loop.detection.restart(second.factory)
-            await _wait_for(lambda: [p.track_id for p in loop.users.value.users] == [2])
+            await _wait_for(
+                lambda: [p.track_id for p in loop.people.value.people] == [2]
+            )
             await asyncio.sleep(0.05)
-            return [(r.active, r.arrived, r.left) for r in loop.users_woken]
+            return [(r.active, r.arrived, r.left) for r in loop.people_woken]
 
     assert _run(run) == [
         (True, (), ()),
         (True, (1,), ()),
-        (True, (), (UserDeparture(1, "stopped"),)),
+        (True, (), (PersonDeparture(1, "stopped"),)),
         (True, (2,), ()),
     ]
 
 
-# --- recognised faces (specs/vision/user_perception.md "Tracks": "Recognised faces") -----
+# --- recognised faces (specs/vision/perception.md "Tracks": "Recognised faces") -----
 
 
 def _known(cx: float, cy: float, key: str | None) -> PixelFace:
@@ -1549,54 +1553,54 @@ def test_a_frame_without_recognition_keeps_the_tracks_key() -> None:
     assert tracks.update([_known(20, 24, "bob")], size, ts=0.3) == [2]
 
 
-def test_the_key_reaches_the_faces_and_the_users() -> None:
+def test_the_key_reaches_the_faces_and_the_people() -> None:
     size = (WIDTH, HEIGHT)
     report = report_from_pixels([_known(20, 24, "alice")], size, _frame(), [1])
     assert report.faces[0].identity == "alice"
     presence = _Presence()
     for _ in range(3):
         presence.see(_known(20, 24, "alice"))
-    users = presence.see(_known(20, 24, "alice"))  # confirmed
-    assert users.users[0].face.identity == "alice"
-    assert users.users[0].identity == "alice"
-    assert [(r.arrived, r.recognised) for r in presence.changes] == [((1,), ())]
+    people = presence.see(_known(20, 24, "alice"))  # confirmed
+    assert people.people[0].face.identity == "alice"
+    assert people.people[0].identity == "alice"
+    assert [(r.arrived, r.identified) for r in presence.changes] == [((1,), ())]
 
 
-def test_a_user_recognised_after_arriving_is_published_once() -> None:
+def test_a_person_identified_after_arriving_is_published_once() -> None:
     """The recogniser is confident only once Alice is already present: the report it
-    happens on is published, naming her in `recognised`; a later sighting without a key
+    happens on is published, naming her in `identified`; a later sighting without a key
     keeps her identity and publishes nothing."""
     presence = _Presence()
     for _ in range(4):
         presence.see(_known(20, 24, None))
     assert [r.arrived for r in presence.changes] == [(1,)]
-    assert presence.see(_known(20, 24, None)).users[0].identity is None
-    users = presence.see(_known(20, 24, "alice"))
-    assert users.recognised == (1,)
-    assert users.users[0].identity == "alice"
+    assert presence.see(_known(20, 24, None)).people[0].identity is None
+    people = presence.see(_known(20, 24, "alice"))
+    assert people.identified == (1,)
+    assert people.people[0].identity == "alice"
     unsure = presence.see(_known(20, 24, None))
-    assert unsure.recognised == ()
-    assert unsure.users[0].identity == "alice"
-    assert unsure.users[0].face.identity is None
+    assert unsure.identified == ()
+    assert unsure.people[0].identity == "alice"
+    assert unsure.people[0].face.identity is None
     assert len(presence.changes) == 2
 
 
-def test_a_recognised_person_jumping_across_the_frame_stays_one_user(
+def test_a_recognised_person_jumping_across_the_frame_stays_one_person(
     fast_frames: None,
 ) -> None:
     """Over the fake's feed: Alice, recognised, jumps from one side of the frame to the
-    other between two frames — the same track id in `faces`, and `users` publishes no
+    other between two frames — the same track id in `faces`, and `people` publishes no
     departure and no new arrival."""
     scene = _Scene([_known(8, 24, "alice")])
 
-    async def run() -> tuple[int, int, list[UsersReport]]:
+    async def run() -> tuple[int, int, list[PeopleReport]]:
         async with _running_custom(scene) as loop:
-            await _wait_for(lambda: bool(loop.users.value.users))
+            await _wait_for(lambda: bool(loop.people.value.people))
             before = loop.faces.value.faces[0].track_id
             scene.faces[:] = [_known(56, 24, "alice")]
             await _wait_for(lambda: loop.faces.value.faces[0].x > 0.5)
             await asyncio.sleep(0.3)
-            return before, loop.faces.value.faces[0].track_id, list(loop.users_woken)
+            return before, loop.faces.value.faces[0].track_id, list(loop.people_woken)
 
     before, after, woken = _run(run)
     assert after == before

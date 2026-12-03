@@ -366,7 +366,7 @@ def assert_tracked(track: Track, *, pitch_ahead: float | None = None) -> None:
 
 async def arm_tracking(bridge: ReachyMiniBridge, *, focus: bool = False) -> None:
     """Tracking on (``live_bridge`` starts with it off) and no aim held — ``attention``
-    at ``watching`` once nobody is present — within ``TRACK_LOST_S`` of a user from a
+    at ``watching`` once nobody is present — within ``TRACK_LOST_S`` of a person from a
     previous test leaving, which the tracker only learns if the detection loop runs: the
     check that the loop is alive."""
     await bridge.start_head_tracking(focus=focus)

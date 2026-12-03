@@ -318,7 +318,7 @@ def _harness_config(host: str, port: int) -> ReachyMiniConfig:
     # module's own session over it — its media backend by the host's locality
     # (`_daemon.robot_options`). See `_daemon.backend` for why the label is safe here.
     # The config names the shipped `yunet` detector (the defaults run none —
-    # specs/vision/user_perception.md "Configuration") with detection and tracking off: a
+    # specs/vision/perception.md "Configuration") with detection and tracking off: a
     # face test turns on what it needs and `face_scene` turns both off after it, so every
     # other test keeps the head on its idle move whoever stands in front of a real robot.
     # The model downloads into the Hugging Face cache on the first live run, as the

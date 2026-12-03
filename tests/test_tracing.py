@@ -547,7 +547,7 @@ def test_head_tracking_verbs_are_one_span_each(spans: InMemorySpanExporter) -> N
         async with ReachyMiniBridge(config) as bridge:
             await bridge.start_head_tracking(focus=True)
             await bridge.stop_head_tracking()
-            with pytest.raises(ValueError, match="no user 7 is present"):
+            with pytest.raises(ValueError, match="no person 7 is present"):
                 await bridge.start_head_tracking(track_id=7)
 
     asyncio.run(run())

@@ -1,4 +1,4 @@
-"""E2E tier: the range of face detection on a live daemon (specs/vision/user_perception.md
+"""E2E tier: the range of face detection on a live daemon (specs/vision/perception.md
 "The range").
 
 With `face_detection.max_distance_m` set, a portrait of the test scene standing beyond it
@@ -31,8 +31,8 @@ from reachy_mini_bridge.bridge import ReachyMiniBridge
 from reachy_mini_bridge.config import FaceDetectionSettings
 from reachy_mini_bridge.face_detection import (
     MAX_DISTANCE_EXIT_SHARE,
-    UserDeparture,
-    UsersReport,
+    PeopleReport,
+    PersonDeparture,
 )
 from reachy_mini_bridge.testing import BridgeLoop, LiveBridge, _daemon, requires_caps
 from reachy_mini_bridge.testing.fixtures import (
@@ -92,7 +92,7 @@ def test_a_portrait_beyond_the_range_is_nobody_until_it_comes_within_it(
     live_bridge_face_range: LiveBridge, range_face_scene: SimSceneClient
 ) -> None:
     """A portrait beyond `max_distance_m` is in neither `bridge.faces` nor
-    `bridge.users`, though the detector finds it; moved within the range it arrives, at
+    `bridge.people`, though the detector finds it; moved within the range it arrives, at
     a distance under the limit; moved back beyond it, it leaves as `"left"` and the
     faces are empty again."""
     bridge, _caps = live_bridge_face_range
@@ -112,14 +112,14 @@ def test_a_portrait_beyond_the_range_is_nobody_until_it_comes_within_it(
             await asyncio.sleep(0.1)
         return False
 
-    async def scenario() -> tuple[list[UsersReport], float | None]:
+    async def scenario() -> tuple[list[PeopleReport], float | None]:
         assert await wait_for(lambda: bridge.faces.value.active, 5.0), (
             "the detection loop did not report active"
         )
-        woken: list[UsersReport] = []
+        woken: list[PeopleReport] = []
 
         async def subscribe() -> None:
-            async for report in bridge.users.changes(every=True):
+            async for report in bridge.people.changes(every=True):
                 woken.append(report)
 
         subscriber = asyncio.create_task(subscribe())
@@ -131,19 +131,21 @@ def test_a_portrait_beyond_the_range_is_nobody_until_it_comes_within_it(
                 "the control: the detector does not find the far portrait, so its "
                 "absence from the reports proves nothing"
             )
-            await asyncio.sleep(2.0)  # several times the users' confirmation
+            await asyncio.sleep(2.0)  # several times the confirmation of an arrival
             assert await detector_sees_a_face(), "the far portrait went out of sight"
             assert bridge.faces.value.active
             assert bridge.faces.value.faces == (), "a face beyond the range is reported"
-            assert bridge.users.value.users == ()
-            assert not any(r.arrived for r in woken), "a user beyond the range arrived"
+            assert bridge.people.value.people == ()
+            assert not any(r.arrived for r in woken), (
+                "a person beyond the range arrived"
+            )
             # Within it: an arrival.
             range_face_scene.place(face, NEAR_POS, duration=1.0)
             assert await wait_for(lambda: any(r.arrived for r in woken), 8.0), (
                 "no arrival once the portrait came within the range"
             )
             await asyncio.sleep(0.5)
-            near = bridge.users.value.users[0].face.distance_m
+            near = bridge.people.value.people[0].face.distance_m
             # Back beyond it: a departure, and nobody in the frame's faces.
             range_face_scene.place(face, FAR_POS, duration=1.0)
             assert await wait_for(lambda: any(r.left for r in woken), 10.0), (
@@ -159,11 +161,11 @@ def test_a_portrait_beyond_the_range_is_nobody_until_it_comes_within_it(
 
     changes, near = live_bridge_face_range.run(scenario())
     print(
-        f"\n[e2e] range {MAX_DISTANCE_M} m: users changes "
+        f"\n[e2e] range {MAX_DISTANCE_M} m: people changes "
         f"{[(r.arrived, r.left) for r in changes]}, arrived at {near} m"
     )
     assert len(changes) == 2, "one arrival and one departure, nothing else"
     (arrived,), departure = changes[0].arrived, changes[1].left
-    assert departure == (UserDeparture(arrived, "left"),)
+    assert departure == (PersonDeparture(arrived, "left"),)
     assert near is not None
     assert near < MAX_DISTANCE_M * (1.0 + MAX_DISTANCE_EXIT_SHARE)

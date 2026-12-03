@@ -217,7 +217,7 @@ def set_attribute(key: str, value: AttributeValue) -> None:
 
 def wall_clock(ts: float) -> datetime:
     """The UTC wall-clock time of ``ts``, a stamp on the bridge's clock
-    (``time.perf_counter()``: a frame's ``ts``, a mic chunk's, a user's sighting).
+    (``time.perf_counter()``: a frame's ``ts``, a mic chunk's, a person's sighting).
 
     The two clocks are read together at the call, so the conversion carries no drift
     accumulated since the process started; it is exact for a recent stamp and drifts

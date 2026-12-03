@@ -61,9 +61,9 @@ from reachy_mini_bridge.errors import (
 )
 from reachy_mini_bridge.face_detection import (
     FaceReport,
+    PeopleReport,
+    PersonDeparture,
     PixelFace,
-    UserDeparture,
-    UsersReport,
 )
 from reachy_mini_bridge.fake_reachy_mini import FAKE_FRAME_HZ, FakeReachyMini
 from reachy_mini_bridge.head_tracking import CameraModel, HeadTrackingReport
@@ -211,9 +211,9 @@ def test_package_front_door_drives_the_fake() -> None:
         "Observable",
         "SoundInterruptedError",
         "SpeechInterruptedError",
-        "UsersReport",
-        "User",
-        "UserDeparture",
+        "PeopleReport",
+        "Person",
+        "PersonDeparture",
         "PixelFace",
         "ReachyMiniBridge",
         "ReachyMiniConfig",
@@ -1249,7 +1249,7 @@ def test_failing_wobbling_enable_unwinds_the_session(
 
 
 def test_the_default_config_runs_no_detector_and_the_switches_refuse() -> None:
-    """specs/vision/user_perception.md "Detectors": with `face_detection.detector` null nothing is
+    """specs/vision/perception.md "Detectors": with `face_detection.detector` null nothing is
     detected and nothing tracks; the switches raise, and the session works otherwise."""
     bridge = ReachyMiniBridge("fake")
     assert bridge.face_detector is None
@@ -1316,7 +1316,7 @@ def test_a_detection_config_entry_cannot_run_fails_before_anything_starts(
 ) -> None:
     """A config assembled in code can say what `from_dict` refuses — a switch on with no
     detector, `custom` with nothing registered or a bad factory
-    (specs/vision/user_perception.md "Custom detectors"): entry refuses it at the top of
+    (specs/vision/perception.md "Custom detectors"): entry refuses it at the top of
     bring-up — no daemon, no robot."""
     robots: list[FakeReachyMini] = []
 
@@ -1392,7 +1392,7 @@ def test_a_detector_that_cannot_be_built_fails_bring_up_and_unwinds() -> None:
 def test_a_detector_that_cannot_be_built_leaves_a_switch_as_it_was(
     error: Exception,
 ) -> None:
-    """specs/vision/user_perception.md "Building the detector": what the factory raises
+    """specs/vision/perception.md "Building the detector": what the factory raises
     is a build failure whatever its type — a `BridgeError` chaining it — while only a
     build the loop cannot run is the caller's `ValueError`; the switches stay off and
     the session works."""
@@ -1433,7 +1433,7 @@ def test_the_configured_width_and_threshold_reach_the_shipped_detector(
     monkeypatch: pytest.MonkeyPatch, fast_faces: None, score_threshold: float | None
 ) -> None:
     """`face_detection.width` and `face_detection.score_threshold` are handed to the
-    shipped detector's constructor (specs/vision/user_perception.md "Configuration"); the
+    shipped detector's constructor (specs/vision/perception.md "Configuration"); the
     `target_fps` ceiling is test_face_detection's to pin."""
     scene = _Scene([_pixel_face(0.0)])
     built: list[tuple[int | None, float | None]] = []
@@ -1496,7 +1496,7 @@ def test_the_head_tracking_report_wakes_on_each_change_of_state(
             await bridge.start_head_tracking()
             attention.append(bridge.attention)
             scene.show(0.0)
-            await _until(lambda: bridge.attention == "engaged")  # once a user
+            await _until(lambda: bridge.attention == "engaged")  # once a person
             attention.append(bridge.attention)
             face_id = bridge.faces.value.faces[0].track_id
             ts_before = bridge.head_tracking.value.ts
@@ -1639,7 +1639,7 @@ def test_tracking_started_without_motors_aims_once_they_are_enabled(
     assert yaw < -5.0
 
 
-# --- faces (specs/vision/user_perception.md) -----------------------------------------------
+# --- faces (specs/vision/perception.md) -----------------------------------------------
 
 
 @pytest.fixture
@@ -1665,30 +1665,30 @@ def test_faces_are_inactive_outside_a_session_and_active_inside(
     assert bridge.faces.value == FaceReport.inactive("custom")
 
 
-def test_users_arrive_inside_a_session_and_leave_as_stopped_at_its_exit(
+def test_people_arrive_inside_a_session_and_leave_as_stopped_at_its_exit(
     fast_faces: None,
 ) -> None:
-    """`bridge.users` (specs/vision/user_perception.md "The users present"): inactive
+    """`bridge.people` (specs/vision/perception.md "The people present"): inactive
     outside a session; the stub's face arrives once confirmed under the track id
     `faces` names; the exit lets them leave as stopped and resets the report."""
     scene = _Scene([_pixel_face(0.2)])
     bridge = ReachyMiniBridge(_custom_config(scene, tracking=False))
-    before = bridge.users.value
+    before = bridge.people.value
 
-    async def run() -> tuple[UsersReport, int]:
+    async def run() -> tuple[PeopleReport, int]:
         async with bridge:
             report = await asyncio.wait_for(
-                bridge.users.wait_for(lambda r: bool(r.users)), 3.0
+                bridge.people.wait_for(lambda r: bool(r.people)), 3.0
             )
             return report, bridge.faces.value.faces[0].track_id
 
     present, face_id = asyncio.run(run())
-    assert before == UsersReport.inactive()
-    assert present.active and [p.track_id for p in present.users] == [face_id]
+    assert before == PeopleReport.inactive()
+    assert present.active and [p.track_id for p in present.people] == [face_id]
     assert present.arrived == (face_id,)
-    after = bridge.users.value
-    assert (after.active, after.users) == (False, ())
-    assert after.left == (UserDeparture(face_id, "stopped"),)
+    after = bridge.people.value
+    assert (after.active, after.people) == (False, ())
+    assert after.left == (PersonDeparture(face_id, "stopped"),)
 
 
 def test_set_face_detection_off_without_tracking_stops_the_loop(
@@ -2040,7 +2040,7 @@ def test_camera_followers_run_through_the_session_and_a_cancel_owns_only_itself(
         bridge.camera.frames()  # after exit: no follower on a camera that is gone
 
 
-# --- faces: the custom detection source (specs/vision/user_perception.md) --------------------
+# --- faces: the custom detection source (specs/vision/perception.md) --------------------
 
 
 # --- what the daemon reports (specs/daemon/daemon.md "What the daemon reports") ---------------
@@ -2681,7 +2681,7 @@ def _custom_config(
     scene: _Scene | _ProjectingScene | None, *, detection: bool = True, **motion: Any
 ) -> ReachyMiniConfig:
     """A fake with a stub detector registered through the `custom` path — the fake's
-    stand-in for a person (specs/vision/user_perception.md "`fake` backend support"); detection
+    stand-in for a person (specs/vision/perception.md "`fake` backend support"); detection
     and tracking on unless told otherwise."""
     tracking = motion.pop("tracking", True)
     if not isinstance(tracking, TrackingSettings):
@@ -2977,7 +2977,7 @@ def test_clearing_the_custom_detector_while_tracking_is_refused(
     ]:
         async with ReachyMiniBridge(_custom_config(scene, detection=False)) as bridge:
             await _wait_for_face_x(bridge, 0.3)
-            await _until(lambda: bridge.attention == "engaged")  # once a user
+            await _until(lambda: bridge.attention == "engaged")  # once a person
             engaged = bridge.attention
             with pytest.raises(
                 ValueError, match="stop head tracking and face detection"
@@ -3008,8 +3008,8 @@ def test_a_silent_detector_releases_the_head_reads_inactive_and_re_engages(
     monkeypatch: pytest.MonkeyPatch, fast_attention: None
 ) -> None:
     """The detector fails on every frame, so no observation reaches the tracks at all:
-    the user stands and the head holds on them until FACE_SOURCE_DOWN_S, when the loop
-    reads its detector down — the report inactive and empty, the users leaving, the aim
+    the person stands and the head holds on them until FACE_SOURCE_DOWN_S, when the loop
+    reads its detector down — the report inactive and empty, the people leaving, the aim
     withdrawn — and the head re-engages once observations return."""
     monkeypatch.setattr(face_detection_module, "FACE_SOURCE_DOWN_S", 0.8)
     scene = _Scene([_pixel_face(0.5)])
@@ -3546,7 +3546,7 @@ def test_face_track_ids_continue_across_sessions_restarts_and_replacement() -> N
 def test_overlapping_detection_starts_build_one_detector_and_stop_leaves_none() -> None:
     """set_face_detection(True) and start_head_tracking() scheduled together build one
     detector and run one loop; stop() leaves no loop and closes that one detector
-    (specs/vision/user_perception.md "Lifecycle")."""
+    (specs/vision/perception.md "Lifecycle")."""
 
     async def run() -> None:
         started, release = threading.Event(), threading.Event()
@@ -3792,7 +3792,7 @@ def test_set_wobbling_off_during_an_emotion_stays_off_after_it() -> None:
 
 
 # --- teardown and mode transitions owned past a cancel (specs/core/bridge.md "Lifecycle",
-# "Cancellation"; specs/vision/user_perception.md "Lifecycle") ---------------------------
+# "Cancellation"; specs/vision/perception.md "Lifecycle") ---------------------------
 
 
 def test_a_cancelled_stop_joins_the_motion_thread_before_the_connection_closes() -> (
@@ -4048,7 +4048,7 @@ def _tilted_config(
 
 
 def test_faces_carry_their_distance_from_the_session_camera_model() -> None:
-    """`Face.distance_m` (specs/vision/user_perception.md "The face report"): the face's
+    """`Face.distance_m` (specs/vision/perception.md "The face report"): the face's
     size through the session's camera model against the detector's box height."""
 
     class _HalfBox(_StubDetector):
@@ -4082,12 +4082,12 @@ def _face_of_height(height_px: float) -> PixelFace:
     )
 
 
-def test_a_face_beyond_the_range_is_nobodys_face_and_nobodys_user(
+def test_a_face_beyond_the_range_is_neither_a_face_nor_a_person(
     fast_faces: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`face_detection.max_distance_m` (specs/vision/user_perception.md "The range"): a
+    """`face_detection.max_distance_m` (specs/vision/perception.md "The range"): a
     face farther than it is not reported and never arrives; one that comes within it
-    does; a user stepping back into the exit margin stays, and leaves — as `"left"` —
+    does; a person stepping back into the exit margin stays, and leaves — as `"left"` —
     once beyond it."""
     monkeypatch.setattr(face_detection_module, "TRACK_LOST_S", 0.3)
 
@@ -4110,38 +4110,38 @@ def test_a_face_beyond_the_range_is_nobodys_face_and_nobodys_user(
         async with ReachyMiniBridge(config) as bridge:
             await asyncio.wait_for(bridge.faces.wait_for(lambda r: r.active), 2.0)
             seen = scene.calls
-            while scene.calls < seen + 8:  # well past the users' confirmation
+            while scene.calls < seen + 8:  # well past the confirmation of an arrival
                 await asyncio.sleep(0.02)
             assert bridge.faces.value.faces == ()
-            assert bridge.users.value.users == ()
+            assert bridge.people.value.people == ()
             # in the margin without having been within the range: still nobody
             scene.faces[:] = [_face_of_height(margin)]
             seen = scene.calls
             while scene.calls < seen + 8:
                 await asyncio.sleep(0.02)
             assert bridge.faces.value.faces == ()
-            assert bridge.users.value.users == ()
-            # within the range: a face, then a user
+            assert bridge.people.value.people == ()
+            # within the range: a face, then a person
             scene.faces[:] = [_face_of_height(16)]
             arrived = await asyncio.wait_for(
-                bridge.users.wait_for(lambda r: bool(r.users)), 3.0
+                bridge.people.wait_for(lambda r: bool(r.people)), 3.0
             )
-            user = arrived.users[0].track_id
-            # back into the margin: the same user, still seen
+            person = arrived.people[0].track_id
+            # back into the margin: the same person, still seen
             scene.faces[:] = [_face_of_height(margin)]
             seen = scene.calls
             while scene.calls < seen + 8:
                 await asyncio.sleep(0.02)
-            present = bridge.users.value.users
-            assert [u.track_id for u in present] == [user]
+            present = bridge.people.value.people
+            assert [u.track_id for u in present] == [person]
             assert present[0].seen
-            assert [f.track_id for f in bridge.faces.value.faces] == [user]
+            assert [f.track_id for f in bridge.faces.value.faces] == [person]
             # beyond the margin: gone from the frame's faces, and they leave
             scene.faces[:] = [_face_of_height(beyond)]
             left = await asyncio.wait_for(
-                bridge.users.wait_for(lambda r: bool(r.left)), 3.0
+                bridge.people.wait_for(lambda r: bool(r.left)), 3.0
             )
-            assert left.left == (UserDeparture(user, "left"),)
+            assert left.left == (PersonDeparture(person, "left"),)
             assert bridge.faces.value.faces == ()
 
     limit = asyncio.run(distance_of(16))
@@ -4244,7 +4244,7 @@ def test_set_tracking_starts_stops_and_refuses_what_it_cannot_apply() -> None:
 # --- a pinned face (specs/motion/head_tracking.md "A pinned face") ------------------------
 
 
-def _two_users() -> tuple[_Scene, PixelFace, PixelFace]:
+def _two_people() -> tuple[_Scene, PixelFace, PixelFace]:
     """A bigger face on the left, a smaller one on the right, for detection alone: the
     motors stay off, so the head never moves and the tracks hold."""
     big = _pixel_face(-0.6)
@@ -4264,7 +4264,7 @@ type _PinState = tuple[str | None, int | None, int | None]  # attention, track, 
 def test_a_pinned_face_is_followed_alone_and_its_loss_leaves_tracking_watching(
     fast_attention: None,
 ) -> None:
-    scene, big, _small = _two_users()
+    scene, big, _small = _two_people()
     bridge = ReachyMiniBridge(_custom_config(scene, tracking=False))
 
     async def run() -> tuple[list[_PinState], int, int]:
@@ -4275,7 +4275,7 @@ def test_a_pinned_face_is_followed_alone_and_its_loss_leaves_tracking_watching(
             return report.attention, report.track_id, report.pinned_track_id
 
         async with bridge:
-            await _wait_until(lambda: len(bridge.users.value.users) == 2)
+            await _wait_until(lambda: len(bridge.people.value.people) == 2)
             left, right = _ids_by_side(bridge)
             await bridge.start_head_tracking(track_id=right)  # the smaller face
             await _wait_until(lambda: bridge.attention == "engaged")
@@ -4301,9 +4301,9 @@ def test_someone_stepping_into_the_followed_persons_spot(
     fast_attention: None, keyed: bool
 ) -> None:
     """Alice, followed, leaves as Bob steps into her spot in the same frame
-    (specs/vision/user_perception.md "Tracks": "Recognised faces"). Without recognition
+    (specs/vision/perception.md "Tracks": "Recognised faces"). Without recognition
     the tracks cannot tell them apart: Bob continues Alice's track, the head stays on
-    the same id and `users` says nothing. With a detector giving keys, Bob is someone
+    the same id and `people` says nothing. With a detector giving keys, Bob is someone
     else: he arrives under his own id, Alice leaves after the miss window, and the head
     switches to him."""
     alice = replace(_pixel_face(0.0), identity="alice" if keyed else None)
@@ -4311,14 +4311,14 @@ def test_someone_stepping_into_the_followed_persons_spot(
     scene = _Scene([alice])
     bridge = ReachyMiniBridge(_custom_config(scene, idle="hold"))
 
-    async def run() -> tuple[int | None, int | None, list[UsersReport]]:
-        woken: list[UsersReport] = []
+    async def run() -> tuple[int | None, int | None, list[PeopleReport]]:
+        woken: list[PeopleReport] = []
         async with bridge:
             await _until(lambda: bridge.attention == "engaged")
             alice_id = bridge.head_tracking.value.track_id
 
             async def subscribe() -> None:
-                async for report in bridge.users.changes(every=True):
+                async for report in bridge.people.changes(every=True):
                     woken.append(report)
 
             subscriber = asyncio.create_task(subscribe())
@@ -4341,26 +4341,26 @@ def test_someone_stepping_into_the_followed_persons_spot(
         # Bob's confirmation and Alice's miss window end about together (0.3 s each
         # here): either may be published first
         assert [a for r in woken for a in r.arrived] == [followed]
-        assert [d for r in woken for d in r.left] == [UserDeparture(alice_id, "left")]
+        assert [d for r in woken for d in r.left] == [PersonDeparture(alice_id, "left")]
 
 
-def test_a_pin_is_checked_against_the_users_and_kept_or_cleared_by_the_verbs(
+def test_a_pin_is_checked_against_the_people_and_kept_or_cleared_by_the_verbs(
     fast_attention: None,
 ) -> None:
-    scene, _big, _small = _two_users()
+    scene, _big, _small = _two_people()
     bridge = ReachyMiniBridge(_custom_config(scene, tracking=False, detection=False))
 
     async def run() -> list[Any]:
         seen: list[Any] = []
         async with bridge:
-            with pytest.raises(ValueError, match="no user 1"):  # detection off
+            with pytest.raises(ValueError, match="no person 1"):  # detection off
                 await bridge.start_head_tracking(track_id=1)
             seen.append(bridge.tracking.enabled)
             await bridge.set_face_detection(True)
-            await _wait_until(lambda: len(bridge.users.value.users) == 2)
+            await _wait_until(lambda: len(bridge.people.value.people) == 2)
             _left, right = _ids_by_side(bridge)
             for wrong in (right + 100, True, "2"):
-                with pytest.raises(ValueError, match="track_id|no user"):
+                with pytest.raises(ValueError, match="track_id|no person"):
                     await bridge.start_head_tracking(track_id=wrong)  # type: ignore[arg-type]
             seen.append(bridge.tracking.enabled)
             await bridge.start_head_tracking(track_id=right)
@@ -4383,7 +4383,7 @@ def test_a_pin_is_checked_against_the_users_and_kept_or_cleared_by_the_verbs(
 
 
 # --- the robot's own moves: a face the camera does not frame is not gone -------------------
-# (specs/motion/head_tracking.md "Whom the head follows", specs/vision/user_perception.md
+# (specs/motion/head_tracking.md "Whom the head follows", specs/vision/perception.md
 # "Tracks": the projecting stub of both specs' fake support)
 
 
@@ -4475,7 +4475,7 @@ def test_an_emotion_that_turns_the_head_away_keeps_the_person(
     """The person 20 degrees to the left, the emotion turning the head 80 degrees to the
     right for longer than the loss time and the miss window: detection runs on and sees
     nobody, the tracker holds — engaged throughout, nothing published — the person
-    stays present on `users`, no departure published, and once the head is back the
+    stays present on `people`, no departure published, and once the head is back the
     person continues their track, the head on them again."""
     monkeypatch.setattr(face_detection_module, "TRACK_LOST_S", 0.2)
     _turning_emotions(monkeypatch, yaw_deg=-80.0, seconds=1.2)
@@ -4492,7 +4492,9 @@ def test_an_emotion_that_turns_the_head_away_keeps_the_person(
             await asyncio.wait_for(
                 bridge.head_tracking.wait_for(lambda r: r.attention == "engaged"), 5.0
             )
-            await asyncio.wait_for(bridge.users.wait_for(lambda r: bool(r.users)), 5.0)
+            await asyncio.wait_for(
+                bridge.people.wait_for(lambda r: bool(r.people)), 5.0
+            )
             await asyncio.sleep(1.0)  # the head settles on the person
             before = bridge.head_tracking.value.track_id
             yaw_before = _yaw_deg(_fake(bridge).last_target[0])
@@ -4502,21 +4504,21 @@ def test_an_emotion_that_turns_the_head_away_keeps_the_person(
                 async for report in bridge.head_tracking.changes():
                     woken.append(report)
 
-            async def subscribe_users() -> None:
-                async for report in bridge.users.changes(every=True):
-                    users_woken.append(report)
+            async def subscribe_people() -> None:
+                async for report in bridge.people.changes(every=True):
+                    people_woken.append(report)
 
             subscriber = asyncio.create_task(subscribe())
-            users_subscriber = asyncio.create_task(subscribe_users())
+            people_subscriber = asyncio.create_task(subscribe_people())
             await asyncio.sleep(0)
             await bridge.play_emotion("sad")
             unseen = scene.unseen - unseen_before
             await asyncio.sleep(1.0)  # the gaze fades back in, the head returns
-            for task in (subscriber, users_subscriber):
+            for task in (subscriber, people_subscriber):
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
-            present.extend(p.track_id for p in bridge.users.value.users)
+            present.extend(p.track_id for p in bridge.people.value.people)
             return (
                 before,
                 bridge.head_tracking.value.track_id,
@@ -4527,12 +4529,12 @@ def test_an_emotion_that_turns_the_head_away_keeps_the_person(
                 _yaw_deg(_fake(bridge).last_target[0]),
             )
 
-    users_woken: list[UsersReport] = []
+    people_woken: list[PeopleReport] = []
     present: list[int] = []
     before, after, seen_as, woken, unseen, yaw_before, yaw_after = asyncio.run(run())
     assert unseen > 3  # the camera lost the person for longer than the miss window
     assert woken == []  # engaged on the same person throughout
-    assert users_woken == []  # present throughout: no departure, no re-arrival
+    assert people_woken == []  # present throughout: no departure, no re-arrival
     assert present == [before]
     assert before is not None and after == before and seen_as == before
     assert yaw_before == pytest.approx(20.0, abs=3.0)

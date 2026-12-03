@@ -30,13 +30,13 @@ import numpy.typing as npt
 from reachy_mini_bridge import (
     BridgeError,
     HeadTrackingReport,
+    PeopleReport,
+    Person,
     ReachyMiniBridge,
     ReachyMiniConfig,
     SoundInterruptedError,
     SpeechInterruptedError,
     SpeechSynthesizer,
-    User,
-    UsersReport,
 )
 from reachy_mini_bridge.face_detection import FaceReport
 
@@ -98,15 +98,15 @@ class FaceView:
 
 
 @dataclass(frozen=True)
-class UsersView:
-    """The users present and whom the head follows, read together by
-    :meth:`ControlPanelController.users_view`: ``active`` (a detector is looking), the
-    ``users`` of ``bridge.users`` in ``track_id`` order, and from ``bridge.head_tracking``
+class PeopleView:
+    """The people present and whom the head follows, read together by
+    :meth:`ControlPanelController.people_view`: ``active`` (a detector is looking), the
+    ``people`` of ``bridge.people`` in ``track_id`` order, and from ``bridge.head_tracking``
     whether ``tracking`` is on, its ``focus``, its ``attention``, the ``track_id`` the head
     follows and the ``pinned_track_id``."""
 
     active: bool
-    users: tuple[User, ...]
+    people: tuple[Person, ...]
     tracking: bool
     focus: bool
     attention: str | None
@@ -290,7 +290,7 @@ class ControlPanelController:
                 meters = [
                     asyncio.create_task(self._mic_meter(bridge)),
                     asyncio.create_task(self._face_meter(bridge)),
-                    asyncio.create_task(self._users_events(bridge)),
+                    asyncio.create_task(self._people_events(bridge)),
                     asyncio.create_task(self._head_events(bridge)),
                 ]
                 ready.set_result(None)
@@ -358,12 +358,12 @@ class ControlPanelController:
         with self._events_lock:
             self._events.appendleft(f"{stamp}.{int(now % 1 * 1000):03d}  {message}")
 
-    async def _users_events(self, bridge: ReachyMiniBridge) -> None:
-        """Log every arrival, departure, recognition and detection flip on
-        ``bridge.users`` (specs/examples/control_panel.md "The tracking events")."""
-        previous = bridge.users.value
-        async for report in bridge.users.changes(every=True):
-            for line in describe_users_change(previous, report):
+    async def _people_events(self, bridge: ReachyMiniBridge) -> None:
+        """Log every arrival, departure, identification and detection flip on
+        ``bridge.people`` (specs/examples/control_panel.md "The tracking events")."""
+        previous = bridge.people.value
+        async for report in bridge.people.changes(every=True):
+            for line in describe_people_change(previous, report):
                 self._event(line)
             previous = report
 
@@ -541,14 +541,14 @@ class ControlPanelController:
             sizes=[f.size for f in report.faces],
         )
 
-    def users_view(self) -> UsersView:
-        """The users present (``bridge.users``) and whom the head follows
+    def people_view(self) -> PeopleView:
+        """The people present (``bridge.people``) and whom the head follows
         (``bridge.head_tracking``), read together — no robot round trip."""
-        users = self._bridge.users.value
+        people = self._bridge.people.value
         head = self._bridge.head_tracking.value
-        return UsersView(
-            active=users.active,
-            users=users.users if users.active else (),
+        return PeopleView(
+            active=people.active,
+            people=people.people if people.active else (),
             tracking=head.active,
             focus=head.focus,
             attention=head.attention,
@@ -673,17 +673,17 @@ class ControlPanelController:
         return self._stop_slot("emotion")
 
 
-def describe_users_change(previous: UsersReport, report: UsersReport) -> list[str]:
-    """The events one published ``bridge.users`` report carries, as panel lines:
-    detection on / off, arrivals, departures with their reason, recognitions."""
+def describe_people_change(previous: PeopleReport, report: PeopleReport) -> list[str]:
+    """The events one published ``bridge.people`` report carries, as panel lines:
+    detection on / off, arrivals, departures with their reason, identifications."""
     lines: list[str] = []
     if report.active and not previous.active:
         lines.append("detection on")
     for track_id in report.arrived:
         lines.append(f"#{track_id} arrived")
-    identities = {user.track_id: user.identity for user in report.users}
-    for track_id in report.recognised:
-        lines.append(f"#{track_id} recognised as {identities.get(track_id)}")
+    identities = {person.track_id: person.identity for person in report.people}
+    for track_id in report.identified:
+        lines.append(f"#{track_id} identified as {identities.get(track_id)}")
     for departure in report.left:
         lines.append(f"#{departure.track_id} left ({departure.reason})")
     if previous.active and not report.active:

@@ -1,5 +1,5 @@
 """Face detection: the detection loop running one detector over the camera feed and the
-observable face report (specs/vision/user_perception.md).
+observable face report (specs/vision/perception.md).
 
 The loop samples the camera feed ([camera](camera.py)) at ``FACE_POLL_HZ``, hands each
 new frame to its detector — the shipped ``yunet`` ([yunet](yunet.py), upstream's model)
@@ -8,7 +8,7 @@ frame to frame, turns the result into a ``FaceReport``, ``update``s the bridge's
 ``Observable[FaceReport]`` on every observation and ``set``s it (wakes subscribers) only
 when the set of faces in view changes — a new ``track_id`` at once, one gone from the
 frame once its absence has held for ``FACE_ABSENT_S`` — or when ``active`` flips. From
-the same tracks it keeps the users present — ``Observable[UsersReport]``, ``set`` on an
+the same tracks it keeps the people present — ``Observable[PeopleReport]``, ``set`` on an
 arrival (a track confirmed), a departure (a track dropped, with its reason) or an
 ``active`` flip. Detection is opt-in: a config names the detector, and with none nothing
 runs.
@@ -45,28 +45,28 @@ __all__ = [
     "FACE_DETECTOR_NAMES",
     "FACE_POLL_HZ",
     "FACE_SOURCE_DOWN_S",
+    "PERSON_CONFIRM_OBSERVATIONS",
+    "PERSON_CONFIRM_S",
     "TRACK_LOST_S",
     "TRACK_MAX_JUMP_FACES",
     "TRACK_MIN_MISSES",
     "UNOBSERVABLE_MAX_S",
-    "USER_CONFIRM_OBSERVATIONS",
-    "USER_CONFIRM_S",
     "Face",
     "FaceDetection",
     "FaceDetector",
     "FaceDetectorFactory",
     "FaceReport",
+    "PeopleReport",
+    "Person",
+    "PersonDeparture",
     "PixelFace",
-    "User",
-    "UserDeparture",
-    "UsersReport",
     "check_face_detector_factory",
     "report_from_pixels",
 ]
 
 _logger = logging.getLogger(__name__)
 
-# The detection loop's timing (specs/vision/user_perception.md "The detection loop"). Module
+# The detection loop's timing (specs/vision/perception.md "The detection loop"). Module
 # constants, not config; read at run time so tests can shorten them.
 # Three polls per frame: a local daemon's camera feed is capped at 10 fps
 # (media_server.IPC_FPS), and sampling it at 10 Hz would add up to a frame's worth of
@@ -77,18 +77,18 @@ FACE_ABSENT_S = 0.3  # a drop in the count is published once it has held this lo
 FACE_SOURCE_DOWN_S = 5.0  # a detector producing nothing this long reads as not looking
 # The width the shipped detector works at by default (`face_detection.width`): frames are
 # subsampled to about this width before detection — twice upstream's own 320, where
-# YuNet's eye-line roll becomes usable for the tracker's mirror (specs/vision/user_perception.md
+# YuNet's eye-line roll becomes usable for the tracker's mirror (specs/vision/perception.md
 # "The shipped detector") — so the detector keeps up with the feed on one CPU thread of a
 # laptop whatever the camera's resolution (1280 wide → stride 2, the Lite's 1920 → stride 3).
 DETECT_WIDTH = 640
 # The physical height a detector's box spans on an adult face — brow to chin for YuNet —
 # for a detector that declares no `box_height_m`: the one ratio that turns a face's size
-# into its distance (specs/vision/user_perception.md "The face report"). A population value.
+# into its distance (specs/vision/perception.md "The face report"). A population value.
 FACE_BOX_HEIGHT_M = 0.18
 # The detector's cost (mean detect time, observations per second) is logged once per run,
 # this long after its first observation — the numbers `width` / `target_fps` are tuned by.
 FACE_COST_LOG_S = 10.0
-# The tracks' gates (specs/vision/user_perception.md "Tracks"): a face continues a track
+# The tracks' gates (specs/vision/perception.md "Tracks"): a face continues a track
 # whose expected pixel lies within this many face sizes of its own centre (the smaller of
 # the two boxes' larger sides, in pixels) — about 0.27 m of movement between two
 # observations at any distance; a track whose face the camera framed and did not show is
@@ -103,25 +103,25 @@ TRACK_MIN_MISSES = 3  # ...and on at least this many observations: the track is 
 # camera cannot be brought onto; longer than the longest recording of the emotions
 # library (16 s), so a move of the robot's own never ends a track.
 UNOBSERVABLE_MAX_S = 20.0
-# A new track joins the users present once it has been seen on this many observations,
-# and at least this long after its first sighting (specs/vision/user_perception.md "The
-# users present"): a one-frame false detection never arrives, a detector's blink on a
+# A new track joins the people present once it has been seen on this many observations,
+# and at least this long after its first sighting (specs/vision/perception.md "The
+# people present"): a one-frame false detection never arrives, a detector's blink on a
 # real face does not restart the count.
-USER_CONFIRM_OBSERVATIONS = 3
-USER_CONFIRM_S = 0.3
-# The range's exit margin (specs/vision/user_perception.md "The range"): a face opens a
+PERSON_CONFIRM_OBSERVATIONS = 3
+PERSON_CONFIRM_S = 0.3
+# The range's exit margin (specs/vision/perception.md "The range"): a face opens a
 # track within `face_detection.max_distance_m` and continues one up to this share beyond
 # it — the distance estimate wanders by about ±5 % of itself from frame to frame, so a
 # person standing at the limit neither arrives and leaves in turns nor flickers.
 MAX_DISTANCE_EXIT_SHARE = 0.125
 
-# The detectors a config names (specs/vision/user_perception.md "Detectors"); `None` is none.
+# The detectors a config names (specs/vision/perception.md "Detectors"); `None` is none.
 FACE_DETECTOR_NAMES = ("yunet", "custom")
 
 
 @dataclass(frozen=True)
 class Face:
-    """One face in front of the robot (specs/vision/user_perception.md "The face report"): in
+    """One face in front of the robot (specs/vision/perception.md "The face report"): in
     the tracker's normalised image coordinates, under the track that follows it."""
 
     x: float  # [-1, 1], x right; the nose when known, else the bbox centre
@@ -174,26 +174,26 @@ class FaceReport:
         return cls(faces=(), ts=0.0, source=source, active=False)
 
 
-# --- the users present (specs/vision/user_perception.md "The users present") -----------------
+# --- the people present (specs/vision/perception.md "The people present") -----------------
 
-# Why a person left the users present: "left" — the camera framed where they were and
+# Why a person left the people present: "left" — the camera framed where they were and
 # did not see them for the miss window; "unseen" — not seen for UNOBSERVABLE_MAX_S, the
 # camera not looking (they may still be there); "stopped" — detection stopped, went down,
 # or its detector was swapped, and every track with it.
 DepartureReason = Literal["left", "unseen", "stopped"]
 
 
-class UserDeparture(NamedTuple):
-    """One person dropped from the users present, and why."""
+class PersonDeparture(NamedTuple):
+    """One person dropped from the people present, and why."""
 
     track_id: int
     reason: DepartureReason
 
 
 @dataclass(frozen=True)
-class User:
+class Person:
     """One person present: a confirmed track the detection loop holds — a track, not an
-    identity (specs/vision/user_perception.md "The users present")."""
+    identity (specs/vision/perception.md "The people present")."""
 
     track_id: int
     seen: bool  # detected on the latest observation
@@ -202,7 +202,7 @@ class User:
     in_view: bool
     last_seen_ts: float  # the frame time of their last sighting (the bridge's clock)
     # the frame time of their track's first sighting, before it was confirmed: the
-    # arrival's report comes USER_CONFIRM_S or more after it
+    # arrival's report comes PERSON_CONFIRM_S or more after it
     first_seen_ts: float
     # how long the camera has framed where they were without seeing them, since their
     # last sighting (the time out of view not counted); 0.0 while seen. They leave as
@@ -210,34 +210,35 @@ class User:
     missing_s: float
     # their face at that last sighting; its bbox is in pixels of that sighting's frame
     face: Face
-    # the recognition key their track holds (specs/vision/user_perception.md "Tracks":
-    # "Recognised faces"): kept through sightings without one; None until recognised
+    # the recognition key their track holds (specs/vision/perception.md "Tracks":
+    # "Recognised faces"): kept through sightings without one; None until identified
     identity: str | None = None
 
 
 @dataclass(frozen=True)
-class UsersReport:
-    """Who is in front of the robot: the value of ``bridge.users``."""
+class PeopleReport:
+    """Who is in front of the robot: the value of ``bridge.people``."""
 
-    users: tuple[User, ...]  # every confirmed held track, in track_id order
+    people: tuple[Person, ...]  # every confirmed held track, in track_id order
     arrived: tuple[int, ...]  # the track_ids confirmed on this report; empty on most
-    left: tuple[UserDeparture, ...]  # the users dropped on this report; empty on most
+    # the people dropped on this report; empty on most
+    left: tuple[PersonDeparture, ...]
     ts: float  # the observation's frame time; 0.0 before any
     active: bool  # a detector is looking; False means "unknown", not "nobody"
-    # the track_ids of users present whose recognition key appeared on this report
-    # (an arrival already recognised is in `arrived` only); empty on most
-    recognised: tuple[int, ...] = ()
+    # the track_ids of people present whose recognition key appeared on this report
+    # (an arrival already identified is in `arrived` only); empty on most
+    identified: tuple[int, ...] = ()
 
     @classmethod
-    def inactive(cls) -> UsersReport:
+    def inactive(cls) -> PeopleReport:
         """The report while no detector is looking (before entry, after exit)."""
-        return cls(users=(), arrived=(), left=(), ts=0.0, active=False)
+        return cls(people=(), arrived=(), left=(), ts=0.0, active=False)
 
 
-class _Users:
-    """The users present, built from the tracks after each observation: a track joins
-    once confirmed (``USER_CONFIRM_OBSERVATIONS`` sightings, ``USER_CONFIRM_S`` after
-    its first), is recognised when its track gains a key, leaves when the tracks drop
+class _People:
+    """The people present, built from the tracks after each observation: a track joins
+    once confirmed (``PERSON_CONFIRM_OBSERVATIONS`` sightings, ``PERSON_CONFIRM_S`` after
+    its first), is identified when its track gains a key, leaves when the tracks drop
     it — with the reason they give — and every person leaves as ``"stopped"`` when the
     tracks are cleared. Pure state; the loop publishes."""
 
@@ -245,16 +246,16 @@ class _Users:
         self._confirmed: set[int] = set()
         self._candidates: dict[int, tuple[float, int]] = {}  # first sighting, count
         self._last: dict[int, tuple[Face, float]] = {}  # last face and its frame time
-        self._first: dict[int, float] = {}  # each confirmed user's first sighting
-        self._identity: dict[int, str | None] = {}  # each confirmed user's key
+        self._first: dict[int, float] = {}  # each confirmed person's first sighting
+        self._identity: dict[int, str | None] = {}  # each confirmed person's key
 
     def observe(
         self, report: FaceReport, tracks: _FaceTracks
-    ) -> tuple[UsersReport, bool]:
+    ) -> tuple[PeopleReport, bool]:
         """The report after ``report``'s observation, ``tracks`` just updated with it,
-        and whether it is a change (an arrival, a recognition or a departure)."""
+        and whether it is a change (an arrival, an identification or a departure)."""
         ts = report.ts
-        left: list[UserDeparture] = []
+        left: list[PersonDeparture] = []
         for track_id, reason in tracks.dropped:
             self._candidates.pop(track_id, None)
             self._last.pop(track_id, None)
@@ -262,7 +263,7 @@ class _Users:
             self._identity.pop(track_id, None)
             if track_id in self._confirmed:
                 self._confirmed.discard(track_id)
-                left.append(UserDeparture(track_id, reason))
+                left.append(PersonDeparture(track_id, reason))
         arrived: list[int] = []
         seen: set[int] = set()
         for face in report.faces:
@@ -273,7 +274,7 @@ class _Users:
                 continue
             first, count = self._candidates.get(track_id, (ts, 0))
             count += 1
-            if count >= USER_CONFIRM_OBSERVATIONS and ts - first >= USER_CONFIRM_S:
+            if count >= PERSON_CONFIRM_OBSERVATIONS and ts - first >= PERSON_CONFIRM_S:
                 self._candidates.pop(track_id, None)
                 self._confirmed.add(track_id)
                 self._first[track_id] = first
@@ -283,14 +284,14 @@ class _Users:
         held = tracks.ids()
         for track_id in [t for t in self._candidates if t not in held]:
             del self._candidates[track_id]  # dropped before it was confirmed: nothing
-        recognised: list[int] = []
+        identified: list[int] = []
         for track_id in sorted(self._confirmed):
             key = tracks.identity.get(track_id)
             if track_id not in arrived and key != self._identity.get(track_id):
-                recognised.append(track_id)
+                identified.append(track_id)
             self._identity[track_id] = key
-        users = tuple(
-            User(
+        people = tuple(
+            Person(
                 track_id=track_id,
                 seen=track_id in seen,
                 in_view=tracks.in_view.get(track_id, True),
@@ -302,21 +303,21 @@ class _Users:
             )
             for track_id in sorted(self._confirmed)
         )
-        changed = bool(arrived or left or recognised)
-        users_report = UsersReport(
-            users, tuple(arrived), tuple(left), ts, True, tuple(recognised)
+        changed = bool(arrived or left or identified)
+        people_report = PeopleReport(
+            people, tuple(arrived), tuple(left), ts, True, tuple(identified)
         )
-        return users_report, changed
+        return people_report, changed
 
-    def clear(self, ts: float, *, active: bool) -> UsersReport:
+    def clear(self, ts: float, *, active: bool) -> PeopleReport:
         """Every person leaves as ``"stopped"``: the tracks were cleared."""
-        left = tuple(UserDeparture(t, "stopped") for t in sorted(self._confirmed))
+        left = tuple(PersonDeparture(t, "stopped") for t in sorted(self._confirmed))
         self._confirmed.clear()
         self._candidates.clear()
         self._last.clear()
         self._first.clear()
         self._identity.clear()
-        return UsersReport(users=(), arrived=(), left=left, ts=ts, active=active)
+        return PeopleReport(people=(), arrived=(), left=left, ts=ts, active=active)
 
     @property
     def present(self) -> bool:
@@ -324,7 +325,7 @@ class _Users:
         return bool(self._confirmed)
 
 
-# --- custom detectors (specs/vision/user_perception.md "Custom detectors") ---------------------
+# --- custom detectors (specs/vision/perception.md "Custom detectors") ---------------------
 
 
 @dataclass(frozen=True)
@@ -335,11 +336,11 @@ class PixelFace:
     nose: tuple[float, float] | None = None  # the point the head aims at
     eyes: tuple[tuple[float, float], tuple[float, float]] | None = None  # right, left
     # roll, pitch, yaw in radians from a detector that fits a head, in the report's
-    # convention (specs/vision/user_perception.md "The face report"); preferred over the eyes
+    # convention (specs/vision/perception.md "The face report"); preferred over the eyes
     orientation: tuple[float, float, float] | None = None
     # an opaque key from a detector that recognises people — a name, a gallery id — set
     # only when it is confident; the tracks never interpret it, only compare it
-    # (specs/vision/user_perception.md "Tracks": "Recognised faces")
+    # (specs/vision/perception.md "Tracks": "Recognised faces")
     identity: str | None = None
 
 
@@ -364,7 +365,7 @@ type FaceDetectorFactory = Callable[[], FaceDetector]
 
 
 def check_face_detector_factory(factory: object) -> None:
-    """Registration-time check (specs/vision/user_perception.md "Custom detectors"):
+    """Registration-time check (specs/vision/perception.md "Custom detectors"):
     ``ValueError`` unless ``factory`` is callable. Nothing is built here — the loop
     builds the detector when it starts, on a worker thread, and validates it then
     (:meth:`FaceDetection.start`)."""
@@ -429,11 +430,11 @@ class _Track:
     missing_s: float = 0.0
     updated_at: float = 0.0
     # its face's direction in the world on its last observation, and that frame's time
-    # (specs/vision/user_perception.md "Tracks": the anchor the expected pixel follows)
+    # (specs/vision/perception.md "Tracks": the anchor the expected pixel follows)
     direction: npt.NDArray[np.float64] | None = None
     seen_at: float = 0.0
     # the last recognition key a face of this track carried; kept through frames without
-    # one (specs/vision/user_perception.md "Tracks": "Recognised faces")
+    # one (specs/vision/perception.md "Tracks": "Recognised faces")
     identity: str | None = None
 
 
@@ -442,7 +443,7 @@ def _pixel_size(face: PixelFace) -> float:
 
 
 class _FaceTracks:
-    """Every face's ``track_id`` (specs/vision/user_perception.md "Tracks"): each observation's
+    """Every face's ``track_id`` (specs/vision/perception.md "Tracks"): each observation's
     faces continue the tracks whose **expected pixels** lie nearest — where the head's
     own motion has moved each track's world direction, through ``geometry``; its last
     centre without one — within ``TRACK_MAX_JUMP_FACES`` face sizes (a size is a box's
@@ -472,7 +473,7 @@ class _FaceTracks:
         self._lost_s = lost_s
         self._geometry = geometry
         self._tracks: list[_Track] = []
-        # The latest update's verdicts, for the users present: whether the camera framed
+        # The latest update's verdicts, for the people present: whether the camera framed
         # each held track, its missing time, its recognition key, and the tracks it
         # dropped with the rule that dropped them.
         self.in_view: dict[int, bool] = {}
@@ -671,7 +672,7 @@ def _in_range(
     box_height_m: float,
     max_distance_m: float,
 ) -> tuple[list[PixelFace], list[bool]]:
-    """The range (specs/vision/user_perception.md "The range"): the faces of ``faces``
+    """The range (specs/vision/perception.md "The range"): the faces of ``faces``
     kept — within ``max_distance_m`` plus its exit margin, or without a distance — and,
     for each, whether it may open a track (within ``max_distance_m``) or only continue
     one (in the margin)."""
@@ -724,7 +725,7 @@ def report_from_pixels(
 def _yunet_factory(
     width: int | None = DETECT_WIDTH, score_threshold: float | None = None
 ) -> FaceDetector:
-    """The shipped detector's factory (specs/vision/user_perception.md "The shipped detector"),
+    """The shipped detector's factory (specs/vision/perception.md "The shipped detector"),
     at the config's ``width`` (``None``: the full frame) and ``score_threshold`` (``None``:
     upstream's own); imported here, not at module load, since `yunet.py` imports this
     module."""
@@ -737,15 +738,15 @@ def _yunet_factory(
 
 
 class FaceDetection:
-    """The detection loop (specs/vision/user_perception.md "The detection loop"): one asyncio
+    """The detection loop (specs/vision/perception.md "The detection loop"): one asyncio
     task sampling the camera feed, running one detector once per new frame and
     publishing on ``faces``, restartable.
 
     ``detector`` names what runs — ``"yunet"`` (the shipped detector), ``"custom"`` (the
     factory registered through ``detector_factory``) or ``None`` (nothing: ``start``
-    refuses). ``on_observation(faces, users)`` hears every observation, undebounced —
-    its face report and the users report built from it — and every clearing of the
-    tracks, with ``None`` for the faces and the users leaving as ``"stopped"``: the
+    refuses). ``on_observation(faces, people)`` hears every observation, undebounced —
+    its face report and the people report built from it — and every clearing of the
+    tracks, with ``None`` for the faces and the people leaving as ``"stopped"``: the
     head tracker's feed. The detector is built from its factory when
     the loop starts, on a worker thread (a build may load a model), and validated
     then; the daemon's own tracking is never touched.
@@ -756,8 +757,8 @@ class FaceDetection:
         *,
         detector: str | None,
         faces: Observable[FaceReport],
-        users: Observable[UsersReport] | None = None,
-        on_observation: Callable[[FaceReport | None, UsersReport], None] | None = None,
+        people: Observable[PeopleReport] | None = None,
+        on_observation: Callable[[FaceReport | None, PeopleReport], None] | None = None,
         feed: CameraFeed | None = None,
         detector_factory: FaceDetectorFactory | None = None,
         width: int | None = DETECT_WIDTH,
@@ -770,7 +771,7 @@ class FaceDetection:
     ) -> None:
         self._name = detector
         # The session's camera model, shared with the head tracker: what turns a face's
-        # size into its distance (specs/vision/user_perception.md "The face report");
+        # size into its distance (specs/vision/perception.md "The face report");
         # and the tracker's geometry anchoring the tracks in the world ("Tracks").
         self._camera = camera
         self._geometry = geometry
@@ -779,13 +780,13 @@ class FaceDetection:
         self._target_fps = target_fps
         self._max_distance_m = max_distance_m
         self._faces = faces
-        self._users = users
-        self._present = _Users()
+        self._people = people
+        self._present = _People()
         self._on_observation = on_observation
         self._feed = feed
         self._detector_factory = detector_factory
         self._task: asyncio.Task[None] | None = None
-        # start() and stop() run one at a time (specs/vision/user_perception.md
+        # start() and stop() run one at a time (specs/vision/perception.md
         # "Lifecycle"): a second start during one in flight waits and finds the loop
         # running; a stop during a start waits for the build and stops what it built.
         self._transition = asyncio.Lock()
@@ -807,7 +808,7 @@ class FaceDetection:
         self._tracks = _FaceTracks(self._allocate_track_id, geometry=self._geometry)
         self._last_frame_id = 0
         # When the current run's tracks began: a frame older than this shows the scene
-        # from before the run, and never seeds a track (specs/vision/user_perception.md
+        # from before the run, and never seeds a track (specs/vision/perception.md
         # "Tracks").
         self._tracks_since = 0.0
         # target_fps: when the detector last started; the cost log's window.
@@ -827,35 +828,35 @@ class FaceDetection:
         """Whether the loop's task is running."""
         return self._task is not None and not self._task.done()
 
-    def _users_active(self) -> bool:
-        return self._users is not None and self._users.value.active
+    def _people_active(self) -> bool:
+        return self._people is not None and self._people.value.active
 
     def _new_tracks(self, *, active: bool) -> None:
         """Start the tracks afresh — a run's start or stop, the detector swapped or down
         — and publish every person present leaving as ``"stopped"``, with ``active`` as
         given; nothing is published when nobody was present and ``active`` is unchanged
-        (specs/vision/user_perception.md "The users present")."""
+        (specs/vision/perception.md "The people present")."""
         self._tracks = _FaceTracks(self._allocate_track_id, geometry=self._geometry)
         self._tracks_since = time.perf_counter()
         present = self._present.present
         report = self._present.clear(time.perf_counter(), active=active)
-        users = self._users
-        if users is not None and (present or users.value.active != active):
-            users.set(report)
+        people = self._people
+        if people is not None and (present or people.value.active != active):
+            people.set(report)
         if present and self._on_observation is not None:
-            self._on_observation(None, report)  # the tracker's followed user left
+            self._on_observation(None, report)  # the tracker's followed person left
 
-    def _observe_users(self, report: FaceReport) -> UsersReport:
-        """The users present after an observation: ``set`` on an arrival, a departure
+    def _observe_people(self, report: FaceReport) -> PeopleReport:
+        """The people present after an observation: ``set`` on an arrival, a departure
         or detection becoming active; ``update`` otherwise. Returns the report."""
-        users_report, changed = self._present.observe(report, self._tracks)
-        users = self._users
-        if users is not None:
-            if changed or not users.value.active:
-                users.set(users_report)
+        people_report, changed = self._present.observe(report, self._tracks)
+        people = self._people
+        if people is not None:
+            if changed or not people.value.active:
+                people.set(people_report)
             else:
-                users.update(users_report)
-        return users_report
+                people.update(people_report)
+        return people_report
 
     def _factory(self) -> FaceDetectorFactory:
         """The factory of the configured detector, or ``ValueError`` when the loop
@@ -892,7 +893,7 @@ class FaceDetection:
         callable ``detect`` — released through its ``close()`` if it has one) and
         ``BridgeError`` chaining whatever the detector's factory raised — a model that
         cannot load, a ``ValueError`` of the factory's own included — with the loop
-        left not running (specs/vision/user_perception.md "Building the detector").
+        left not running (specs/vision/perception.md "Building the detector").
         """
         async with self._transition:
             if self.running:
@@ -919,7 +920,7 @@ class FaceDetection:
     async def stop(self) -> None:
         """Stop sampling and publish the inactive report. A no-op on a loop that never
         started; a stop during a ``start()`` waits for it and stops the loop it built.
-        Owned once called (specs/vision/user_perception.md "Lifecycle"): a cancel of the
+        Owned once called (specs/vision/perception.md "Lifecycle"): a cancel of the
         caller is absorbed until the loop has stopped and its detector is released, and
         propagates then — the switch that asked for the stop stands."""
         if await owned(self._stop()):
@@ -998,7 +999,7 @@ class FaceDetection:
             return faces, time.perf_counter() - started
 
     def _account(self, call_s: float) -> None:
-        """The cost log (specs/vision/user_perception.md "The detection loop"): one ``INFO``
+        """The cost log (specs/vision/perception.md "The detection loop"): one ``INFO``
         line, ``FACE_COST_LOG_S`` after the run's first observation."""
         if self._cost_logged:
             return
@@ -1043,7 +1044,7 @@ class FaceDetection:
                 await self._release(detector)
                 return None
             self._detector = detector
-            self._new_tracks(active=self._users_active())
+            self._new_tracks(active=self._people_active())
         frame = feed.latest()
         if frame is None or frame.frame_id == self._last_frame_id:
             return None  # nothing new: the detector runs once per frame
@@ -1121,16 +1122,16 @@ class FaceDetection:
                     published = FaceReport.inactive(self._name)
                     self._faces.set(published)
                     lower_since = None
-                    # Nobody is watching: the users present leave, and whoever is
+                    # Nobody is watching: the people present leave, and whoever is
                     # there when frames return is confirmed afresh, under new ids.
                     self._new_tracks(active=False)
                 await asyncio.sleep(1.0 / FACE_POLL_HZ)
                 continue
             failing_since = None
             down = False
-            users_report = self._observe_users(report)
+            people_report = self._observe_people(report)
             if self._on_observation is not None:
-                self._on_observation(report, users_report)
+                self._on_observation(report, people_report)
             published, lower_since = self._publish(report, published, lower_since)
             await asyncio.sleep(1.0 / FACE_POLL_HZ)
 

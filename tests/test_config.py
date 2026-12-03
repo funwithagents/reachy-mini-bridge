@@ -39,7 +39,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 def test_defaults() -> None:
     cfg = ReachyMiniConfig()
     assert ReachyMiniConfig.from_dict({}) == cfg
-    # Detection is opt-in (specs/vision/user_perception.md): no detector, no detection, and
+    # Detection is opt-in (specs/vision/perception.md): no detector, no detection, and
     # tracking off since it needs a detector.
     assert cfg.face_detection == FaceDetectionSettings(detector=None, enabled=False)
     # tracking off, its posture on for when it runs (specs/core/config.md "`motion.tracking`")

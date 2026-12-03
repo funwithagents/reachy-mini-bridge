@@ -1,4 +1,4 @@
-"""E2E tier: the `custom` detection path on a live daemon (specs/vision/user_perception.md
+"""E2E tier: the `custom` detection path on a live daemon (specs/vision/perception.md
 "Custom detectors", specs/vision/camera.md).
 
 It registers the bridge's shipped detector class through the `custom` path — as a
@@ -40,9 +40,9 @@ from reachy_mini_bridge.config import (
 )
 from reachy_mini_bridge.face_detection import (
     TRACK_LOST_S,
+    PeopleReport,
+    PersonDeparture,
     PixelFace,
-    UserDeparture,
-    UsersReport,
 )
 from reachy_mini_bridge.testing import BridgeLoop, LiveBridge, _daemon, requires_caps
 from reachy_mini_bridge.testing.fixtures import (
@@ -146,7 +146,7 @@ def test_custom_detector_converges_on_the_face(
     assert attention == "engaged"
 
 
-# --- a recognising detector (specs/vision/user_perception.md "Tracks": "Recognised faces") --
+# --- a recognising detector (specs/vision/perception.md "Tracks": "Recognised faces") --
 
 
 def _signature(image: npt.NDArray[np.uint8], bbox: tuple[float, ...]) -> Any:
@@ -229,14 +229,14 @@ async def _enrol(
 
 
 async def _recognised(bridge: ReachyMiniBridge, key: str, timeout: float = 5.0) -> int:
-    """The track id of the face carrying ``key``, once a confirmed user does."""
+    """The track id of the face carrying ``key``, once a confirmed person does."""
     deadline = time.perf_counter() + timeout
     while True:
-        for user in bridge.users.value.users:
-            if user.seen and user.identity == key:
-                return user.track_id
+        for person in bridge.people.value.people:
+            if person.seen and person.identity == key:
+                return person.track_id
         assert time.perf_counter() < deadline, (
-            f"no user recognised as {key}: {bridge.faces.value.faces}"
+            f"no person recognised as {key}: {bridge.faces.value.faces}"
         )
         await asyncio.sleep(0.05)
 
@@ -277,16 +277,18 @@ def test_recognition_keeps_someone_stepping_in_apart(
     the newcomer continue the other's track."""
     bridge, _caps = recognising
 
-    async def scenario() -> tuple[int, int, list[int], list[UserDeparture], int | None]:
+    async def scenario() -> tuple[
+        int, int, list[int], list[PersonDeparture], int | None
+    ]:
         await bridge.set_motors_state("enabled")
         await arm_tracking(bridge)
         custom_face_scene.spawn(DEFAULT_FACE_POS, name="face_1")
         first = await _recognised(bridge, "face_1")
         await track_onto(bridge, "recognised: face_1 ahead", 0.0)
-        woken: list[UsersReport] = []
+        woken: list[PeopleReport] = []
 
         async def subscribe() -> None:
-            async for report in bridge.users.changes(every=True):
+            async for report in bridge.people.changes(every=True):
                 woken.append(report)
 
         subscriber = asyncio.create_task(subscribe())
@@ -317,5 +319,5 @@ def test_recognition_keeps_someone_stepping_in_apart(
     print(f"\n[e2e] recognised: {first} -> {second}; arrived {arrived}, left {left}")
     assert second != first  # the newcomer did not take the other's track
     assert arrived == [second]
-    assert left == [UserDeparture(first, "left")]
+    assert left == [PersonDeparture(first, "left")]
     assert followed == second

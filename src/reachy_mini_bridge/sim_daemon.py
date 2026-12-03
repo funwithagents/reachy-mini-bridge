@@ -5,7 +5,7 @@
 [--sim-display NAME]... [upstream flags...]`` runs upstream's daemon with a choice of
 camera source and the viewer displays. The daemon's own face tracking is left as upstream
 ships it and never armed: the bridge detects faces on the host, from the camera stream the
-daemon serves, and aims the head with its own tracker (specs/vision/user_perception.md,
+daemon serves, and aims the head with its own tracker (specs/vision/perception.md,
 specs/motion/head_tracking.md).
 
 ``--camera webcam`` relays a host camera into the stream the MuJoCo daemon's media server

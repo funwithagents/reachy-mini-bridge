@@ -37,7 +37,7 @@ from examples.control_panel.controller import (
     ControlPanelController,
     FaceView,
     PanelState,
-    UsersView,
+    PeopleView,
     draw_faces,
 )
 from examples.control_panel.session import SECTION, RobotSession
@@ -159,35 +159,35 @@ def _yes(flag: bool) -> str:
     return "yes" if flag else "**no**"
 
 
-def users_markdown(view: UsersView) -> str:
-    """The users present as a table: one row per user, ``●`` on the one the head
+def people_markdown(view: PeopleView) -> str:
+    """The people present as a table: one row per person, ``●`` on the one the head
     follows, ``📌`` on the pinned one."""
     if not view.active:
         return "— (no detector is looking)"
-    if not view.users:
+    if not view.people:
         return "nobody present"
     lines = [
-        "| user | seen | in view | missing | position | size | distance | identity |",
+        "| person | seen | in view | missing | position | size | distance | identity |",
         "|---|---|---|---|---|---|---|---|",
     ]
-    for user in view.users:
-        face = user.face
-        mark = " ●" if user.track_id == view.track_id else ""
-        pin = " 📌" if user.track_id == view.pinned_track_id else ""
+    for person in view.people:
+        face = person.face
+        mark = " ●" if person.track_id == view.track_id else ""
+        pin = " 📌" if person.track_id == view.pinned_track_id else ""
         distance = "—" if face.distance_m is None else f"{face.distance_m:.2f} m"
-        missing = f"{user.missing_s:.1f} s" if user.missing_s else "—"
+        missing = f"{person.missing_s:.1f} s" if person.missing_s else "—"
         lines.append(
-            f"| **#{user.track_id}**{mark}{pin} | {_yes(user.seen)}"
-            f" | {_yes(user.in_view)} | {missing} | ({face.x:+.2f}, {face.y:+.2f})"
-            f" | {face.size:.2f} | {distance} | {user.identity or '—'} |"
+            f"| **#{person.track_id}**{mark}{pin} | {_yes(person.seen)}"
+            f" | {_yes(person.in_view)} | {missing} | ({face.x:+.2f}, {face.y:+.2f})"
+            f" | {face.size:.2f} | {distance} | {person.identity or '—'} |"
         )
     return "\n".join(lines)
 
 
-def head_tracking_markdown(view: UsersView) -> str:
+def head_tracking_markdown(view: PeopleView) -> str:
     """The Head tracking heading, with whom the head follows in it: ``#4`` (pinned or not), nobody while
-    watching (with the pin a lost pinned user leaves), or tracking off; focus when on.
-    The followed user's state is their row in the users table."""
+    watching (with the pin a lost pinned person leaves), or tracking off; focus when on.
+    The followed person's state is their row in the people table."""
     if not view.tracking:
         return "### Head tracking: off"
     focus = " · focus" if view.focus else ""
@@ -202,11 +202,11 @@ def head_tracking_markdown(view: UsersView) -> str:
     return f"### Head tracking: following #{view.track_id}{pinned}{focus}"
 
 
-def refresh_users(controller: ControlPanelController) -> tuple[str, str, str]:
-    """One users tick: the users table, the head tracking, the tracking events."""
-    view = controller.users_view()
+def refresh_people(controller: ControlPanelController) -> tuple[str, str, str]:
+    """One tick of the people view: the people table, the head tracking, the tracking events."""
+    view = controller.people_view()
     return (
-        users_markdown(view),
+        people_markdown(view),
         head_tracking_markdown(view),
         "\n".join(controller.tracking_events()),
     )
@@ -445,7 +445,7 @@ def _robot_tab(model: AppModel, session: RobotSession) -> gr.Markdown:
         motors_radio,
     ]
     # Then what the robot sees and hears (left) beside what it detects: the faces
-    # in view, the users present, whom the head follows (right), each heading
+    # in view, the people present, whom the head follows (right), each heading
     # carrying its live summary.
     with gr.Row():
         with gr.Column():
@@ -458,8 +458,8 @@ def _robot_tab(model: AppModel, session: RobotSession) -> gr.Markdown:
         with gr.Column():
             gr.Markdown("## Detection and tracking")
             faces_md = gr.Markdown("### Faces")
-            gr.Markdown("### Users")
-            users_md = gr.Markdown()
+            gr.Markdown("### People")
+            people_md = gr.Markdown()
             head_md = gr.Markdown("### Head tracking")
 
     # Last, the state (left) and the logs (right): the verbs' outcomes in one
@@ -530,10 +530,10 @@ def _robot_tab(model: AppModel, session: RobotSession) -> gr.Markdown:
         api_name="refresh_camera",
     )
     camera_timer.tick(
-        lambda: refresh_session_users(session),
-        outputs=[users_md, head_md, events_box],
+        lambda: refresh_session_people(session),
+        outputs=[people_md, head_md, events_box],
         show_progress="hidden",
-        api_name="refresh_users",
+        api_name="refresh_people",
     )
 
     def bind(
@@ -584,12 +584,12 @@ def refresh_session_camera(
     return refresh_camera(controller, log)
 
 
-def refresh_session_users(session: RobotSession) -> tuple[str, str, str]:
-    """One users tick over the session: `refresh_users`, or nothing with none."""
+def refresh_session_people(session: RobotSession) -> tuple[str, str, str]:
+    """One tick of the people view over the session: `refresh_people`, or nothing with none."""
     controller = session.controller
     if controller is None or not controller.running:
         return NO_SESSION, "### Head tracking", ""
-    return refresh_users(controller)
+    return refresh_people(controller)
 
 
 def build_page(

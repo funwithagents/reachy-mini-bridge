@@ -37,10 +37,10 @@ from .face_detection import (
     Face,
     FaceDetector,
     FaceReport,
+    PeopleReport,
+    Person,
+    PersonDeparture,
     PixelFace,
-    User,
-    UserDeparture,
-    UsersReport,
 )
 from .head_tracking import HeadTrackingReport
 from .microphone import MicChunk
@@ -65,6 +65,9 @@ __all__ = [
     "MirroringSettings",
     "MotorsNotEnabledError",
     "Observable",
+    "PeopleReport",
+    "Person",
+    "PersonDeparture",
     "PersonalSpaceSettings",
     "PixelFace",
     "ReachyMiniBridge",
@@ -75,7 +78,4 @@ __all__ = [
     "StreamingSpeechSynthesizer",
     "TTSEngineSynthesizer",
     "TrackingSettings",
-    "User",
-    "UserDeparture",
-    "UsersReport",
 ]
