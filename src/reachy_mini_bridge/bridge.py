@@ -65,7 +65,7 @@ from .errors import (
 from .face_detection import (
     FaceDetection,
     FaceReport,
-    UsersReport,
+    PeopleReport,
     check_face_detector_factory,
 )
 from .fake_reachy_mini import FakeReachyMini
@@ -96,7 +96,7 @@ _logger = logging.getLogger(__name__)
 _DROP_ACK_S = 0.5
 
 # The refusal of a detection or tracking switch without a detector
-# (specs/vision/user_perception.md "Configuration").
+# (specs/vision/perception.md "Configuration").
 _NO_DETECTOR_MESSAGE = (
     "face detection and head tracking need a face detector, but face_detection.detector is "
     'null: name one in the config — "yunet" (the shipped detector) or "custom" '
@@ -427,17 +427,17 @@ class ReachyMiniBridge:
         self._head_tracking: Observable[HeadTrackingReport] = Observable(
             HeadTrackingReport.inactive(), history=CHANGE_HISTORY
         )
-        # Faces (specs/vision/user_perception.md): the report, readable at any time and
+        # Faces (specs/vision/perception.md): the report, readable at any time and
         # outliving sessions; the caller's detection switch (config default, reset on
         # exit); and the detection loop while entered.
         self._faces: Observable[FaceReport] = Observable(
             FaceReport.inactive(self._config.face_detection.detector),
             history=CHANGE_HISTORY,
         )
-        # The users present (specs/vision/user_perception.md "The users present"), built
+        # The people present (specs/vision/perception.md "The people present"), built
         # by the detection loop from its tracks; outliving sessions like the faces.
-        self._users: Observable[UsersReport] = Observable(
-            UsersReport.inactive(), history=CHANGE_HISTORY
+        self._people: Observable[PeopleReport] = Observable(
+            PeopleReport.inactive(), history=CHANGE_HISTORY
         )
         self._face_detection_wanted = self._config.face_detection.enabled
         self._detection: FaceDetection | None = None
@@ -585,7 +585,7 @@ class ReachyMiniBridge:
             # (specs/core/config.md "Validation rules"); refused here, before anything starts.
             raise ValueError(_NO_DETECTOR_MESSAGE)
         if cfg.face_detection.detector == "custom":
-            # Checked before anything is entered (specs/vision/user_perception.md "Custom
+            # Checked before anything is entered (specs/vision/perception.md "Custom
             # detectors"): a bad or missing detector fails bring-up with nothing to undo.
             self._check_face_detector(self._face_detector)
         stack = AsyncExitStack()
@@ -675,7 +675,7 @@ class ReachyMiniBridge:
             info = await self._start_daemon_info(robot, report)
             # One camera model per session (specs/motion/head_tracking.md "The aim"): the
             # tracker aims with it, the detection loop turns face sizes into distances
-            # with it (specs/vision/user_perception.md "The face report"), the face
+            # with it (specs/vision/perception.md "The face report"), the face
             # markers place faces with it.
             camera_model = self._camera_model(robot, info)
             self._tracker = HeadTracker(
@@ -687,13 +687,13 @@ class ReachyMiniBridge:
             )
             if self._tracking.enabled:
                 self._tracker.start()
-            # The detection loop (specs/vision/user_perception.md "Lifecycle"), feeding the
+            # The detection loop (specs/vision/perception.md "Lifecycle"), feeding the
             # tracker while tracking is on: the configured detector (the shipped
             # `yunet`, or the registered custom one) over the camera feed.
             detection = FaceDetection(
                 detector=cfg.face_detection.detector,
                 faces=self._faces,
-                users=self._users,
+                people=self._people,
                 on_observation=self._on_face_observation,
                 feed=camera,
                 detector_factory=self._face_detector,
@@ -807,8 +807,8 @@ class ReachyMiniBridge:
                 self._faces.set(
                     FaceReport.inactive(self._config.face_detection.detector)
                 )
-            if self._users.value.active or self._users.value.users:
-                self._users.set(UsersReport.inactive())
+            if self._people.value.active or self._people.value.people:
+                self._people.set(PeopleReport.inactive())
             self._reset_head_tracking()
         if interrupted:
             raise asyncio.CancelledError()
@@ -881,15 +881,15 @@ class ReachyMiniBridge:
         return info
 
     def _on_face_observation(
-        self, report: FaceReport | None, users: UsersReport
+        self, report: FaceReport | None, people: PeopleReport
     ) -> None:
-        """The detection loop's every observation, undebounced — the faces and the users
+        """The detection loop's every observation, undebounced — the faces and the people
         present — and every clearing of its tracks: the tracker's feed while tracking
         is on."""
         tracker = self._tracker
         if tracker is None or not self._tracking.enabled:
             return
-        tracker.observe(report, users)
+        tracker.observe(report, people)
 
     async def _sync_detection(self) -> None:
         """Run the detection loop while anyone needs faces (the caller's switch, or
@@ -1180,24 +1180,26 @@ class ReachyMiniBridge:
             attributes[tracing.ATTR_TRACK_ID] = track_id
         with tracing.verb_span(tracing.SPAN_START_HEAD_TRACKING, attributes):
             if track_id is not None:
-                self._require_user(track_id)
+                self._require_person(track_id)
             settings = replace(self._tracking, enabled=True)
             if focus is not None:
                 settings = replace(settings, focus=focus)
             await self.set_tracking(settings)
             self._require_tracker().pin(track_id)
 
-    def _require_user(self, track_id: object) -> None:
+    def _require_person(self, track_id: object) -> None:
         if isinstance(track_id, bool) or not isinstance(track_id, int):
             raise ValueError(  # noqa: TRY004 - ValueError is the bridge's bad-input error
                 f"track_id must be a face's track_id (an int), got {track_id!r}"
             )
         self._require_tracker()
-        users = self._users.value
-        present = sorted(user.track_id for user in users.users) if users.active else []
+        people = self._people.value
+        present = (
+            sorted(person.track_id for person in people.people) if people.active else []
+        )
         if track_id not in present:
             raise ValueError(
-                f"no user {track_id} is present: pin a track_id from bridge.users "
+                f"no person {track_id} is present: pin a track_id from bridge.people "
                 f"(present now: {present or 'none'})"
             )
 
@@ -1285,11 +1287,11 @@ class ReachyMiniBridge:
     @property
     def faces(self) -> Observable[FaceReport]:
         """The faces in front of the robot as the detection loop last saw them
-        (specs/vision/user_perception.md): ``faces.value`` is the current :class:`FaceReport`;
+        (specs/vision/perception.md): ``faces.value`` is the current :class:`FaceReport`;
         ``async for report in faces.changes()`` wakes when the set of faces in view
         changes — a new ``track_id`` at once, one gone from the frame after a debounce —
         or detection starts or stops; never on a face merely moving. Who is *present*,
-        through the robot's own moves, is :attr:`users`.
+        through the robot's own moves, is :attr:`people`.
 
         Readable at any time: outside a session, and while no detector is looking, the
         value is the inactive, empty report (``active=False`` means *unknown*, not
@@ -1298,21 +1300,21 @@ class ReachyMiniBridge:
         return self._faces
 
     @property
-    def users(self) -> Observable[UsersReport]:
-        """The users in front of the robot (specs/vision/user_perception.md "The users
-        present"): ``users.value`` is the current :class:`UsersReport` — every
+    def people(self) -> Observable[PeopleReport]:
+        """The people in front of the robot (specs/vision/perception.md "The people
+        present"): ``people.value`` is the current :class:`PeopleReport` — every
         confirmed track the detection loop holds, kept through a move of the robot's
         own that takes them out of view. ``changes()`` wakes on an arrival (``arrived``),
         a departure (``left``, with its reason) or detection starting or stopping —
         never on a face moving or going out of view; ``changes(every=True)`` misses
-        none of them. A ``User.track_id`` is what ``start_head_tracking(track_id=...)``
+        none of them. A ``Person.track_id`` is what ``start_head_tracking(track_id=...)``
         pins and what ``faces`` and ``head_tracking`` name.
 
         Readable at any time: outside a session, and while no detector is looking, the
         value is the inactive, empty report (``active=False`` means *unknown*, not
         *nobody*).
         """
-        return self._users
+        return self._people
 
     async def set_face_detection(self, enabled: bool) -> None:
         """Whether the detection loop runs for the caller's sake.
@@ -1370,7 +1372,7 @@ class ReachyMiniBridge:
 
     async def set_face_detector(self, factory: FaceDetectorFactory | None) -> None:
         """Register the custom detector for ``face_detection.detector: "custom"``
-        (specs/vision/user_perception.md "Custom detectors"): a zero-argument callable
+        (specs/vision/perception.md "Custom detectors"): a zero-argument callable
         returning an object with ``detect(frame_bgr, ts) -> Sequence[PixelFace]`` — a
         class is one — or ``None`` to clear it.
 

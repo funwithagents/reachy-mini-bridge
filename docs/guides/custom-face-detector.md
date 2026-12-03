@@ -2,7 +2,7 @@
 
 How to run a face detector of your own inside the bridge: the head follows the faces it
 finds and `bridge.faces` reports them, exactly as with the shipped detector. Design:
-[specs/vision/user_perception.md](../../specs/vision/user_perception.md) "Custom detectors".
+[specs/vision/perception.md](../../specs/vision/perception.md) "Custom detectors".
 
 You need this only when the shipped detector is not what you want. `"face_detection":
 {"detector": "yunet"}` names upstream's own YuNet model, wrapped by the bridge — nothing to
@@ -46,9 +46,9 @@ matched to it first (two people crossing keep their ids), and a recognised face 
 moved too far while unseen still continues its track. A frame without a key changes
 nothing; a wrong key splits a person or lets someone take another's id, so keep the
 threshold strict. The key comes back on `bridge.faces` as `Face.identity`, and on
-`bridge.users` as `User.identity` — the key the person's track holds, kept through frames
-your recogniser was unsure on. A person recognised only after they arrived is named in
-that report's `recognised`, which wakes `users.changes()` as an arrival does.
+`bridge.people` as `Person.identity` — the key the person's track holds, kept through frames
+your recogniser was unsure on. A person identified only after they arrived is named in
+that report's `identified`, which wakes `people.changes()` as an arrival does.
 
 The shipped detector is the worked example —
 [src/reachy_mini_bridge/yunet.py](../../src/reachy_mini_bridge/yunet.py) is a class whose
@@ -145,7 +145,7 @@ pose it was taken from, so the tracker aims each face against the pose it was ac
 from. `source` reads `"custom"`. The head tracker then chooses whom to follow — the biggest
 face, kept while seen, a vanished face waited for before switching — and publishes that
 choice, by `track_id`, on `bridge.head_tracking`. The fields are in
-[specs/vision/user_perception.md](../../specs/vision/user_perception.md) "The face report" and
+[specs/vision/perception.md](../../specs/vision/perception.md) "The face report" and
 [specs/motion/head_tracking.md](../../specs/motion/head_tracking.md) "Whom the head follows".
 
 The live test [tests-e2e/test_custom_faces.py](../../tests-e2e/test_custom_faces.py) registers

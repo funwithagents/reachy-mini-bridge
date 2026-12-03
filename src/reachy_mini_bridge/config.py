@@ -81,7 +81,7 @@ SIM_DISPLAYS = ("camera_overlay", "robot_gaze", "face_markers")
 # The idle modes (specs/motion/motion.md "Presence and the idle mode"); motion.IdleMode is the
 # same three values as a type.
 IDLE_MODES = ("breathing", "hold", "custom")
-# The face detection sources (specs/vision/user_perception.md "Detection sources").
+# The face detection sources (specs/vision/perception.md "Detection sources").
 FACE_DETECTORS = ("yunet", "custom")
 
 # Upstream kwargs the bridge owns; each maps to the config field that replaces it.
@@ -429,7 +429,7 @@ class AudioSettings:
 
 @dataclass
 class FaceDetectionSettings:
-    """Face detection (specs/vision/user_perception.md, specs/core/config.md): which detector
+    """Face detection (specs/vision/perception.md, specs/core/config.md): which detector
     finds the faces, whether the detection loop runs from session entry, and what the
     detector may cost. Opt-in: with no detector named, nothing is detected and nothing
     tracks."""
@@ -448,7 +448,7 @@ class FaceDetectionSettings:
     # A ceiling on detections per second; None = once per new camera frame.
     target_fps: float | None = None
     # How far from the robot's camera a face may be to count, in metres: a face beyond
-    # it is not reported and is nobody's user; None = no limit.
+    # it is not reported and is never one of the people present; None = no limit.
     max_distance_m: float | None = None
     # Python only: the custom detector's factory, used when detector is "custom".
     face_detector: Callable[[], FaceDetector] | None = None

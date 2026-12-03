@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 
 from reachy_mini_bridge.bridge import ReachyMiniBridge
-from reachy_mini_bridge.face_detection import TRACK_LOST_S, UsersReport
+from reachy_mini_bridge.face_detection import TRACK_LOST_S, PeopleReport
 from reachy_mini_bridge.head_tracking import (
     TRACKING_SWITCH_S,
     HeadTrackingReport,
@@ -73,7 +73,7 @@ from reachy_mini_bridge.testing.sim_scene import (
 # headless sim renders no camera, a robot has no scriptable face. The portrait plane goes
 # through the real pipeline: rendered by the daemon, streamed to the client, found by the
 # bridge's shipped detector on the camera feed (the `yunet` detector `live_bridge` configures,
-# specs/vision/user_perception.md), and the bridge's own tracker aims the head
+# specs/vision/perception.md), and the bridge's own tracker aims the head
 # (specs/motion/head_tracking.md). So these tests check how the head moves and where it settles:
 # toward the face, past it once by a bounded amount and never oscillating, onto the yaw
 # the face's position implies, with the tracked face at the image centre. Watch the
@@ -312,14 +312,14 @@ def test_an_emotion_that_turns_the_head_away_keeps_the_person(
     face_scene: SimSceneClient,
     emotions_library: None,
 ) -> None:
-    """specs/motion/head_tracking.md "Whom the head follows", specs/vision/user_perception.md
+    """specs/motion/head_tracking.md "Whom the head follows", specs/vision/perception.md
     "Tracks": the move takes the portrait out of the camera's view for longer than
     the miss window (`TRACK_LOST_S`), with detection running on — the faces report
     empties — yet the tracker neither hands the head back nor loses the person's track:
     engaged throughout with nothing published, the same `track_id` after the move, and
-    the head back up on the portrait. The person stays present on `bridge.users`:
-    no departure and no arrival published through the move (specs/vision/user_perception.md
-    "The users present")."""
+    the head back up on the portrait. The person stays present on `bridge.people`:
+    no departure and no arrival published through the move (specs/vision/perception.md
+    "The people present")."""
     bridge, _caps = live_bridge
 
     async def scenario() -> tuple[
@@ -351,14 +351,14 @@ def test_an_emotion_that_turns_the_head_away_keeps_the_person(
                     empties += 1
                 await asyncio.sleep(0.1)
 
-        assert await wait_for(lambda: bool(bridge.users.value.users), 3.0)
+        assert await wait_for(lambda: bool(bridge.people.value.people), 3.0)
 
-        async def watch_users() -> None:
-            async for report in bridge.users.changes(every=True):
-                users_woken.append(report)
+        async def watch_people() -> None:
+            async for report in bridge.people.changes(every=True):
+                people_woken.append(report)
 
         watcher = asyncio.create_task(watch_faces())
-        users_watcher = asyncio.create_task(watch_users())
+        people_watcher = asyncio.create_task(watch_people())
         changes = _Changes(bridge)
         try:
             await bridge.play_emotion(AWAY_EMOTION)
@@ -373,10 +373,10 @@ def test_an_emotion_that_turns_the_head_away_keeps_the_person(
         )
         await asyncio.sleep(2.0)  # the gaze fades back in, the head returns
         await changes.stop()
-        users_watcher.cancel()
+        people_watcher.cancel()
         with suppress(asyncio.CancelledError):
-            await users_watcher
-        present.extend(p.track_id for p in bridge.users.value.users)
+            await people_watcher
+        present.extend(p.track_id for p in bridge.people.value.people)
         pitch_after = yaw_pitch_deg(
             await asyncio.to_thread(bridge.robot.get_current_head_pose)
         )[1]
@@ -388,7 +388,7 @@ def test_an_emotion_that_turns_the_head_away_keeps_the_person(
             pitch_after,
         )
 
-    users_woken: list[UsersReport] = []
+    people_woken: list[PeopleReport] = []
     present: list[int] = []
     before, after, woken, empties, pitch_after = live_bridge.run(scenario())
     print(
@@ -398,7 +398,7 @@ def test_an_emotion_that_turns_the_head_away_keeps_the_person(
     assert empties >= int(TRACK_LOST_S / 0.1)  # out of view longer than the loss time
     assert woken == []  # engaged on the same person throughout
     assert before is not None and after == before
-    assert users_woken == []  # present throughout: no departure, no re-arrival
+    assert people_woken == []  # present throughout: no departure, no re-arrival
     assert present == [before]
     assert bridge.attention == "engaged"
     assert pitch_after < -10.0  # looking up at it again (pitch negative is up)
@@ -527,23 +527,23 @@ def _followed_centred(bridge: ReachyMiniBridge) -> bool:
 
 
 async def _both_in_view(bridge: ReachyMiniBridge, count: int = 2) -> None:
-    """Until ``count`` faces are in view and each is a user — confirmed, so the tracker
+    """Until ``count`` faces are in view and each is a person — confirmed, so the tracker
     may follow it and a caller pin it. Polls the values: a face returning within the
     absence window is a silent `update`, which `wait_for` would not see."""
     deadline = time.perf_counter() + 5.0
 
     def ready() -> bool:
         faces = bridge.faces.value
-        users = {u.track_id for u in bridge.users.value.users if u.seen}
+        people = {u.track_id for u in bridge.people.value.people if u.seen}
         return (
             faces.active
             and len(faces.faces) == count
-            and all(f.track_id in users for f in faces.faces)
+            and all(f.track_id in people for f in faces.faces)
         )
 
     while not ready():
         assert time.perf_counter() < deadline, (
-            f"not {count} users in view after 5 s: {bridge.faces.value.faces}"
+            f"not {count} people in view after 5 s: {bridge.faces.value.faces}"
         )
         await asyncio.sleep(0.05)
 
@@ -739,7 +739,7 @@ def test_a_face_gone_for_good_hands_over_to_the_other_then_the_head_is_released(
 ) -> None:
     """The switch, then the loss: the followed face despawned, the head holds for about
     `TRACKING_SWITCH_S`, then follows the other face (one change naming it) and turns
-    onto it; that one despawned too, attention reads `watching` once its user has left (`TRACK_LOST_S`)."""
+    onto it; that one despawned too, attention reads `watching` once its person has left (`TRACK_LOST_S`)."""
     bridge, _caps = live_bridge
 
     async def scenario() -> tuple[float, Track, int, list[Any], float, tuple[Any, Any]]:
@@ -884,7 +884,7 @@ def _rolled_face_quat(roll_deg: float) -> tuple[float, float, float, float]:
 def test_the_face_report_reads_a_portrait_s_distance(
     live_bridge: LiveBridge, face_scene: SimSceneClient
 ) -> None:
-    """specs/vision/user_perception.md "The face report": `distance_m`, from the face's
+    """specs/vision/perception.md "The face report": `distance_m`, from the face's
     size through the sim camera's pinhole against the detector's box height, reads the
     life-size portrait's distance from the eye camera within a tenth."""
     bridge, _caps = live_bridge

@@ -15,7 +15,7 @@ tests:
 
 ## Purpose
 
-The bridge's video feed: **one reader** of the robot's camera, running for the whole session, publishing the newest frame — with the time it was taken and the head pose it was taken from — for any number of consumers to sample at their own rate: the detection loop ([user_perception.md](user_perception.md)), a caller's own code (a display, an agent tool reading a picture), and a vision graph built with another library — or to follow, frame by frame, from the event loop ("Followers" below). `bridge.camera` is that feed.
+The bridge's video feed: **one reader** of the robot's camera, running for the whole session, publishing the newest frame — with the time it was taken and the head pose it was taken from — for any number of consumers to sample at their own rate: the detection loop ([perception.md](perception.md)), a caller's own code (a display, an agent tool reading a picture), and a vision graph built with another library — or to follow, frame by frame, from the event loop ("Followers" below). `bridge.camera` is that feed.
 
 Upstream hands frames out one at a time: the client's camera pipeline ends in a GStreamer `appsink` holding one buffer (`drop=True`, `max-buffers=1`), and `media.get_frame()` pulls it — each frame returned once, then `None` (after a wait of up to 20 ms) until the next arrives ([../docs/internals/upstream-sdk-notes.md](../../docs/internals/upstream-sdk-notes.md) "Perception"). Two readers in one process therefore steal frames from each other, silently: a display refreshing at 5 Hz takes half the frames a detector polling at 30 Hz would have seen, and the head tracker's input rate drops with no error anywhere. The feed owns the pull, so nothing else in the process calls `get_frame()`.
 
@@ -64,7 +64,7 @@ Two doors into the same frames, the consumer's loop choosing: `latest()` for a *
 - **`wait_for(predicate)`** returns `latest()` at once when the predicate holds for it, else the first published frame that does; it raises `BridgeError` when the feed stops first. The check-then-follow never misses a frame, since `latest()` is never behind the observable.
 - **Checks at the call.** `frames()` and `wait_for` on a feed that is not running raise `BridgeError` where they are called, not at the first `async for` — the rule of `audio_input()` ([microphone.md](../audio/microphone.md)). `latest()` never raises: `None` before the first frame and outside a session.
 - **Cancellation.** `frames()` is a spanning verb ([bridge.md](../core/bridge.md) "Cancellation"): a cancel of the consuming task, a `break`, or the iterator's `aclose()` ends that follower and detaches it; the reader, every other follower and the session go on untouched.
-- **The detection loop samples.** It polls `latest()` on its own clock ([user_perception.md](user_perception.md) "The detection loop"): under a `target_fps` ceiling it takes one frame per period and skips the rest, so a wake-up per frame would serve it nothing; without a ceiling it picks a new frame up within a third of a frame period, against a pipeline 200 ms long. It stays a sampler, and the feed's followers cost it nothing: a `set` with no follower is one loop callback per frame.
+- **The detection loop samples.** It polls `latest()` on its own clock ([perception.md](perception.md) "The detection loop"): under a `target_fps` ceiling it takes one frame per period and skips the rest, so a wake-up per frame would serve it nothing; without a ceiling it picks a new frame up within a third of a frame period, against a pipeline 200 ms long. It stays a sampler, and the feed's followers cost it nothing: a `set` with no follower is one loop callback per frame.
 
 ### The frame's time and the head pose
 
@@ -87,7 +87,7 @@ hands = HandStage(bridge.camera, target_fps=30)   # vision-modules; no adapter, 
 
 The compatibility is **structural, not a dependency**: the bridge's core imports no vision library ([project.md](../project.md)), and the library's protocols are satisfied by shape. The feed's tests in `tests/` read the frame's three members — `frame_id`, `ts`, `image` — and the feed's `latest()` by these names, so a rename on the bridge's side is caught here, and the library's side pins the same shape from its end. The frame-ownership rule above (read-only, copy before drawing) is the library's too.
 
-Detectors follow the same principle: a detector written against the bridge's `FaceDetector` protocol ([user_perception.md](user_perception.md) "Custom detectors") runs in the bridge's detection loop or in a vision graph over the same feed; the bridge's shipped detector wraps the model upstream already depends on, and further families would arrive behind per-feature extras ([user_perception.md](user_perception.md) open question 7) — lazily, never in the core.
+Detectors follow the same principle: a detector written against the bridge's `FaceDetector` protocol ([perception.md](perception.md) "Custom detectors") runs in the bridge's detection loop or in a vision graph over the same feed; the bridge's shipped detector wraps the model upstream already depends on, and further families would arrive behind per-feature extras ([perception.md](perception.md) open question 7) — lazily, never in the core.
 
 ### `fake` backend support
 
@@ -96,7 +96,7 @@ Detectors follow the same principle: a detector written against the bridge's `Fa
 ## Relationship to the other specs
 
 - **[bridge.md](../core/bridge.md):** `bridge.camera`; the feed's place in the session lifecycle; `frames()` among the spanning verbs of the cancellation contract; `get_camera_frame()` retired; `CameraFrame` exported from the front door.
-- **[user_perception.md](user_perception.md):** the detection loop samples the feed and copies the frame's `ts` and `head_pose` onto its report, whichever detector runs.
+- **[perception.md](perception.md):** the detection loop samples the feed and copies the frame's `ts` and `head_pose` onto its report, whichever detector runs.
 - **[head_tracking.md](../motion/head_tracking.md):** aims a report carrying a pose against it directly; estimates the delay for one without.
 - **[motion.md](../motion/motion.md):** `head_pose_at`, the feed's source of a frame's pose.
 - **[observable.md](../core/observable.md):** the followers' channel — an `Observable` the reader thread publishes into through `set_threadsafe`.

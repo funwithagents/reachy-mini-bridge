@@ -33,7 +33,7 @@ from reachy_mini_bridge.config import (
     SimCameraSettings,
     TrackingSettings,
 )
-from reachy_mini_bridge.face_detection import Face, FaceReport, User, UsersReport
+from reachy_mini_bridge.face_detection import Face, FaceReport, PeopleReport, Person
 from reachy_mini_bridge.fake_reachy_mini import FakeReachyMini
 from reachy_mini_bridge.head_tracking import (
     SIM_EYE_CAMERA_FOVY_DEG,
@@ -57,12 +57,12 @@ if TYPE_CHECKING:
 DETECT_HZ = 10.0  # upstream's detector sees the camera feed at 10 fps
 
 
-def _present(report: FaceReport) -> UsersReport:
-    """Every face of ``report`` a user present and seen: the users the detection loop
+def _present(report: FaceReport) -> PeopleReport:
+    """Every face of ``report`` a person present and seen: the people the detection loop
     reports beside a frame whose faces have all been confirmed."""
-    return UsersReport(
-        users=tuple(
-            User(
+    return PeopleReport(
+        people=tuple(
+            Person(
                 track_id=f.track_id,
                 seen=True,
                 in_view=True,
@@ -81,21 +81,21 @@ def _present(report: FaceReport) -> UsersReport:
 
 
 def _observe(tracker: HeadTracker, report: FaceReport) -> None:
-    """An observation whose faces are all users present (the geometry tests' feed)."""
+    """An observation whose faces are all people present (the geometry tests' feed)."""
     tracker.observe(report, _present(report))
 
 
 class _Tracks:
-    """A stand-in for the detection loop's tracks and users (specs/vision/user_perception.md
-    "Tracks", "The users present") over faces scripted with their track ids: a face is a
-    user from its first sighting — the confirmation is test_face_detection's to pin —
+    """A stand-in for the detection loop's tracks and people (specs/vision/perception.md
+    "Tracks", "The people present") over faces scripted with their track ids: a face is a
+    person from its first sighting — the confirmation is test_face_detection's to pin —
     missing while the camera frames where it was seen, gone once missing
     ``TRACK_LOST_S`` over ``TRACK_MIN_MISSES`` observations, or unseen
     ``UNOBSERVABLE_MAX_S`` whatever the view. A fixed camera frames every direction."""
 
     def __init__(self, camera: CameraModel) -> None:
         self.camera = camera
-        self.users: dict[int, dict[str, Any]] = {}
+        self.people: dict[int, dict[str, Any]] = {}
 
     def _direction(
         self, face: Face, pose: npt.NDArray[np.float64] | None
@@ -115,22 +115,22 @@ class _Tracks:
 
     def observe(
         self, faces: tuple[Face, ...], ts: float, pose: Any = None
-    ) -> UsersReport:
+    ) -> PeopleReport:
         seen = {f.track_id: f for f in faces}
-        for track_id, user in list(self.users.items()):
+        for track_id, person in list(self.people.items()):
             if track_id in seen:
                 continue
-            if self._in_view(user["direction"], pose):
-                user["misses"] += 1
-                user["missing"] += ts - user["updated"]
-            user["updated"] = ts
+            if self._in_view(person["direction"], pose):
+                person["misses"] += 1
+                person["missing"] += ts - person["updated"]
+            person["updated"] = ts
             if (
-                user["misses"] >= fd.TRACK_MIN_MISSES
-                and user["missing"] >= fd.TRACK_LOST_S
-            ) or ts - user["seen"] > fd.UNOBSERVABLE_MAX_S:
-                del self.users[track_id]
+                person["misses"] >= fd.TRACK_MIN_MISSES
+                and person["missing"] >= fd.TRACK_LOST_S
+            ) or ts - person["seen"] > fd.UNOBSERVABLE_MAX_S:
+                del self.people[track_id]
         for track_id, face in seen.items():
-            self.users[track_id] = {
+            self.people[track_id] = {
                 "face": face,
                 "seen": ts,
                 "updated": ts,
@@ -138,18 +138,18 @@ class _Tracks:
                 "missing": 0.0,
                 "direction": self._direction(face, pose),
             }
-        return UsersReport(
-            users=tuple(
-                User(
+        return PeopleReport(
+            people=tuple(
+                Person(
                     track_id=track_id,
                     seen=track_id in seen,
                     in_view=True,
-                    last_seen_ts=user["seen"],
-                    first_seen_ts=user["seen"],
-                    missing_s=user["missing"],
-                    face=user["face"],
+                    last_seen_ts=person["seen"],
+                    first_seen_ts=person["seen"],
+                    missing_s=person["missing"],
+                    face=person["face"],
                 )
-                for track_id, user in sorted(self.users.items())
+                for track_id, person in sorted(self.people.items())
             ),
             arrived=(),
             left=(),
@@ -157,9 +157,9 @@ class _Tracks:
             active=True,
         )
 
-    def clear(self, ts: float) -> UsersReport:
-        self.users.clear()
-        return UsersReport(users=(), arrived=(), left=(), ts=ts, active=False)
+    def clear(self, ts: float) -> PeopleReport:
+        self.people.clear()
+        return PeopleReport(people=(), arrived=(), left=(), ts=ts, active=False)
 
 
 # The posture's defaults, which the posture tests expect (specs/core/config.md "`motion.tracking`").
@@ -593,7 +593,7 @@ class _Chooser:
 
     def clear(self) -> None:
         """The detection loop clearing its tracks (stopped, its detector down or
-        swapped): every user leaves."""
+        swapped): every person leaves."""
         self.tracker.observe(None, self.tracks.clear(self.clock.now))
 
     def aim_at(self, face: Face) -> Any:
@@ -629,19 +629,19 @@ FAR = 0.12  # ...one further back, still above TRACKING_MIN_SIZE (0.07)
 SPECK = 0.05  # below it
 
 
-def test_a_face_not_yet_a_user_is_not_acquired(
+def test_a_face_not_yet_a_person_is_not_acquired(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The tracker chooses among the users present: a face the detection loop has not
+    """The tracker chooses among the people present: a face the detection loop has not
     confirmed — a one-frame false detection, a newcomer's first sightings — never turns
-    the head, however big; once it is a user, it is acquired at once."""
+    the head, however big; once it is a person, it is acquired at once."""
     chooser = _Chooser(monkeypatch)
     ghost = _person(1, 0.4, NEAR)
     report = FaceReport(faces=(ghost,), ts=0.1, source="custom", active=True)
-    empty = UsersReport(users=(), arrived=(), left=(), ts=0.1, active=True)
-    chooser.tracker.observe(report, empty)  # seen, not a user
+    empty = PeopleReport(people=(), arrived=(), left=(), ts=0.1, active=True)
+    chooser.tracker.observe(report, empty)  # seen, not a person
     assert chooser.tracker.following is None and chooser.aims == []
-    chooser.see(ghost)  # confirmed: a user now
+    chooser.see(ghost)  # confirmed: a person now
     assert chooser.tracker.following == 1 and chooser.aiming_at(ghost)
 
 
@@ -727,8 +727,8 @@ def test_silence_holds_the_aim_until_the_tracks_are_cleared(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """No observation at all after a sighting — a dead camera, a detector that keeps
-    raising — leaves the users as they stood, and the aim with them, until the
-    detection loop reads its detector down and clears its tracks: the followed user
+    raising — leaves the people as they stood, and the aim with them, until the
+    detection loop reads its detector down and clears its tracks: the followed person
     leaves, and the loss is published once (specs/motion/head_tracking.md "Easing, loss,
     focus")."""
     chooser = _Chooser(monkeypatch)
@@ -736,7 +736,7 @@ def test_silence_holds_the_aim_until_the_tracks_are_cleared(
     sets = len(chooser.published)
     chooser.tick(after=4.0)  # silence
     assert chooser.tracker.following == 1 and chooser.aims[-1] is not None
-    chooser.clear()  # the detector down: every user leaves
+    chooser.clear()  # the detector down: every person leaves
     assert chooser.tracker.following is None and chooser.aims[-1] is None
     assert len(chooser.published) == sets + 1
     assert chooser.published[-1].attention == "watching"
@@ -745,7 +745,7 @@ def test_silence_holds_the_aim_until_the_tracks_are_cleared(
 def test_the_loss_counts_from_the_last_sighting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The followed user leaves once the tracks have missed them ``TRACK_LOST_S`` in
+    """The followed person leaves once the tracks have missed them ``TRACK_LOST_S`` in
     view over ``TRACK_MIN_MISSES`` observations — counted from their last sighting,
     however few observations came in between."""
     monkeypatch.setattr(fd, "TRACK_LOST_S", 2.0)
@@ -890,16 +890,16 @@ def test_a_pinned_face_never_switches_and_its_loss_keeps_the_pin(
     assert chooser.tracker.following == 1 and chooser.aiming_at(pinned)
 
 
-def test_a_pin_on_a_user_missing_holds_the_aim_until_they_leave(
+def test_a_pin_on_a_person_missing_holds_the_aim_until_they_leave(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pinning a user present but not seen: the head holds where it looked — no step,
+    """Pinning a person present but not seen: the head holds where it looked — no step,
     no fade — and lets go when the tracks drop them, the pin kept."""
     monkeypatch.setattr(fd, "TRACK_LOST_S", 2.0)
     chooser = _Chooser(monkeypatch)
     seen, missing = _person(1, 0.3, NEAR), _person(2, -0.3, FAR)
     chooser.see(seen, missing)
-    chooser.see(seen, after=0.5)  # user 2 missing since their sighting
+    chooser.see(seen, after=0.5)  # person 2 missing since their sighting
     aims = len(chooser.aims)
     chooser.tracker.pin(2)
     assert chooser.report.value.track_id == 2
@@ -1344,7 +1344,7 @@ def test_the_exit_margin_is_a_share_of_the_distance_unless_configured(
 
 # --- the robot's own moves: out of view, not missing --------------------------------------
 # (specs/motion/head_tracking.md "Whom the head follows"; the detection loop's rule,
-# specs/vision/user_perception.md "Tracks", is test_face_detection's to pin)
+# specs/vision/perception.md "Tracks", is test_face_detection's to pin)
 
 
 def _mounted(monkeypatch: pytest.MonkeyPatch) -> _Chooser:
@@ -1406,7 +1406,7 @@ def test_the_camera_sweeping_over_someone_else_does_not_switch(
 
 
 def test_the_out_of_view_hold_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``UNOBSERVABLE_MAX_S`` without a sighting, the tracks drop the user whatever the
+    """``UNOBSERVABLE_MAX_S`` without a sighting, the tracks drop the person whatever the
     view, and the head lets them go."""
     monkeypatch.setattr(fd, "UNOBSERVABLE_MAX_S", 3.0)
     chooser = _mounted(monkeypatch)

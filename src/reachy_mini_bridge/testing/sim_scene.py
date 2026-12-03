@@ -120,7 +120,7 @@ FACE_HEIGHT_M = 0.36
 # The test scene's pool of hidden portraits (specs/testing/sim_scene.md "A pool of
 # portraits"): MuJoCo compiles a scene at load, so the props a test may spawn are written
 # into the file up front. One prop per person — no two props show the same face, so a
-# test's users never look alike; a portrait costs a body and a box.
+# test's people never look alike; a portrait costs a body and a box.
 FACE_POOL_SIZE = len(FACE_IMAGES)
 # The pool's props whose person is not looking at the robot, for the tests that need one.
 TURNED_FACE = "face_3"

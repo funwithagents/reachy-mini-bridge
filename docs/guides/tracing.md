@@ -87,9 +87,9 @@ The [reference](../reference/api.md#tracing) lists every span, event and attribu
 
 `PrintSteps` stands for whatever your application does with spans. The SDK's own `ConsoleSpanExporter` prints each span whole, as JSON; an OTLP exporter sends them to a collector or a tracing backend that draws the trace as a timeline; a processor of your own, like the one above, feeds a latency view in your application. That choice is the application's — the bridge only creates the spans.
 
-## Frames, faces and users
+## Frames, faces and people
 
-What runs continuously — the camera feed, the microphone, face detection, the users present — belongs to no single call, so it has no span. Its values carry a time, `ts`, on the bridge's clock, and `wall_clock` converts one to the UTC time a span uses:
+What runs continuously — the camera feed, the microphone, face detection, the people present — belongs to no single call, so it has no span. Its values carry a time, `ts`, on the bridge's clock, and `wall_clock` converts one to the UTC time a span uses:
 
 ```python
 from reachy_mini_bridge.tracing import wall_clock
@@ -98,7 +98,7 @@ frame = bridge.camera.latest()
 print(wall_clock(frame.ts))  # when that frame was read, as a UTC datetime
 ```
 
-To measure how fast you reacted to someone arriving: `User.first_seen_ts` is when the detector first saw them, and the report that names them in `arrived` comes once they are confirmed, 0.3 s or more later ([perception-and-tracking.md](perception-and-tracking.md)).
+To measure how fast you reacted to someone arriving: `Person.first_seen_ts` is when the detector first saw them, and the report that names them in `arrived` comes once they are confirmed, 0.3 s or more later ([perception-and-tracking.md](perception-and-tracking.md)).
 
 ## What the numbers leave out
 
