@@ -11,7 +11,7 @@ tests:
 
 # Verb tracing (`tracing.py`)
 
-**Status:** Implemented
+**Status:** Updated
 
 ## Purpose
 
@@ -98,11 +98,11 @@ The tracer name, the span names, the event names, the attribute keys and the out
 
 - **Wall clock.** A span's start, its events and its end are UTC wall-clock times, comparable with the spans of any other package. Each span anchors once — `time.time_ns()` read at its start — and every later stamp adds the time elapsed on `time.perf_counter()`, the bridge's clock ([camera.md](../vision/camera.md) "The frame's time and the head pose"). The stamps of one span therefore never step backwards, and a moment the motion loop stamped on the bridge's clock lands on the same scale. Two spans' anchors agree to the wall clock's resolution: microseconds on macOS and Linux, up to the system clock's tick (15.6 ms at its coarsest) on Windows.
 - **Stamped from any thread.** An event is added to the span object it belongs to, with an explicit timestamp, so a moment observed on the motion loop's thread or in a task the synthesizer created is stamped the same way as one on the caller's task.
-- **`wall_clock(ts)`** converts a stamp on the bridge's clock — a `CameraFrame.ts`, a `MicChunk.ts`, a `User.first_seen_ts` — to a UTC `datetime`, reading both clocks at the call. It is what an application uses to place a frame time on a trace: exact for a recent stamp, and independent of which monotonic clock the application's other libraries read (`time.monotonic()` is another clock than `time.perf_counter()` on Windows before Python 3.13).
+- **`wall_clock(ts)`** converts a stamp on the bridge's clock — a `CameraFrame.ts`, a `MicChunk.ts`, a `Person.first_seen_ts` — to a UTC `datetime`, reading both clocks at the call. It is what an application uses to place a frame time on a trace: exact for a recent stamp, and independent of which monotonic clock the application's other libraries read (`time.monotonic()` is another clock than `time.perf_counter()` on Windows before Python 3.13).
 
 ### Continuous work carries stamps
 
-The camera feed, the mic feed, the detection loop and the head tracker run at their own rate and belong to no single call. Their values carry a `ts` on the bridge's clock, and `wall_clock` converts it. The users present add the stamp an arrival's latency needs: `User.first_seen_ts`, the frame time of the track's first sighting, so the time a detector took to see someone and the confirmation that follows (`USER_CONFIRM_S`, `USER_CONFIRM_OBSERVATIONS`) are told apart ([user_perception.md](../vision/user_perception.md) "The users present").
+The camera feed, the mic feed, the detection loop and the head tracker run at their own rate and belong to no single call. Their values carry a `ts` on the bridge's clock, and `wall_clock` converts it. The people present add the stamp an arrival's latency needs: `Person.first_seen_ts`, the frame time of the track's first sighting, so the time a detector took to see someone and the confirmation that follows (`PERSON_CONFIRM_S`, `PERSON_CONFIRM_OBSERVATIONS`) are told apart ([perception.md](../vision/perception.md) "The people present").
 
 ### The module
 

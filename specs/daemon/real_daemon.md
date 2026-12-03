@@ -82,7 +82,7 @@ The deterministic `tests/` tier pins, with no robot, no USB and no pipeline:
 
 - **[daemon.md](daemon.md):** the `real` launch recipe runs this launcher; the readiness probe is side-effect-free for the reason above.
 - **[sim_daemon.md](sim_daemon.md):** the same pattern — a module of ours that patches upstream in-process and calls its `main()` — for the MuJoCo daemon; the two launchers share nothing but the shape, because their corrections do not overlap.
-- **[bridge.md](../core/bridge.md):** the camera feed (`bridge.camera`, [camera.md](../vision/camera.md)) on a real robot depends on the daemon having opened the robot's camera; with the check it does, and with the exposure correction its frames are lit as the camera's auto-exposure wants them — the detector's business ([user_perception.md](../vision/user_perception.md)) as much as a viewer's.
+- **[bridge.md](../core/bridge.md):** the camera feed (`bridge.camera`, [camera.md](../vision/camera.md)) on a real robot depends on the daemon having opened the robot's camera; with the check it does, and with the exposure correction its frames are lit as the camera's auto-exposure wants them — the detector's business ([perception.md](../vision/perception.md)) as much as a viewer's.
 - **[config.md](../core/config.md):** no field. Both corrections make the camera do what every user expects of it; the one trade-off, a frame rate that can ease in a dark room, is invisible to the bridge's own consumers. An opt-out is the moment a WebRTC viewer needs a constant 60 fps (open question 4).
 
 ## Open questions
