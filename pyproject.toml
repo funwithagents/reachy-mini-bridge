@@ -31,6 +31,25 @@ dependencies = [
     # bad tick (specs/motion/motion.md "Lifecycle"). Already resolved through reachy-mini
     # (websockets<16,>=12); declared because the bridge imports it directly.
     "websockets>=12",
+    # Off Linux, reachy-mini brings GStreamer as the gstreamer-bundle wheels, whose
+    # components it requires as `~=1.28.x`, free to float to 1.28.10. That release's
+    # `unixfdsrc` drops every buffer stamped before the client pipeline's base time, and
+    # the daemon stamps every camera frame `pts` 0 (its sender pipeline runs on the audio
+    # clock), so a client on 1.28.10 receives no camera frame at all: `get_frame()` stays
+    # `None`, the bridge's camera feed is empty, on the sim and the robot alike.
+    # 1.28.6 and 1.28.9 deliver them. Capped as dependencies, not a `[tool.uv]`
+    # constraint, so every consumer inherits it; lifted once the daemon stamps real times
+    # (docs/internals/upstream-sdk-notes.md "Perception").
+    "gstreamer-cli<1.28.10; sys_platform != 'linux'",
+    "gstreamer-ext-runtime<1.28.10; sys_platform != 'linux'",
+    "gstreamer-gtk<1.28.10; sys_platform != 'linux'",
+    "gstreamer-libs<1.28.10; sys_platform != 'linux'",
+    "gstreamer-plugins<1.28.10; sys_platform != 'linux'",
+    "gstreamer-plugins-gpl<1.28.10; sys_platform != 'linux'",
+    "gstreamer-plugins-gpl-restricted<1.28.10; sys_platform != 'linux'",
+    "gstreamer-plugins-libs<1.28.10; sys_platform != 'linux'",
+    "gstreamer-plugins-restricted<1.28.10; sys_platform != 'linux'",
+    "gstreamer-python<1.28.10; sys_platform != 'linux'",
 ]
 
 [project.urls]

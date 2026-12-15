@@ -3670,6 +3670,16 @@ version = "0.1.0"
 source = { editable = "." }
 default-groups = ["demo", "dev", "tts"]
 dependencies = [
+    { name = "gstreamer-cli", marker = "sys_platform != 'linux'" },
+    { name = "gstreamer-ext-runtime", marker = "sys_platform != 'linux'" },
+    { name = "gstreamer-gtk", marker = "sys_platform != 'linux'" },
+    { name = "gstreamer-libs", marker = "sys_platform != 'linux'" },
+    { name = "gstreamer-plugins", marker = "sys_platform != 'linux'" },
+    { name = "gstreamer-plugins-gpl", marker = "sys_platform != 'linux'" },
+    { name = "gstreamer-plugins-gpl-restricted", marker = "sys_platform != 'linux'" },
+    { name = "gstreamer-plugins-libs", marker = "sys_platform != 'linux'" },
+    { name = "gstreamer-plugins-restricted", marker = "sys_platform != 'linux'" },
+    { name = "gstreamer-python", marker = "sys_platform != 'linux'" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'win32'" },
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'win32'" },
     { name = "opentelemetry-api" },
@@ -3762,6 +3772,16 @@ tts = [
 requires-dist = [
     { name = "cmeel-tinyxml2", marker = "extra == 'placo'", specifier = ">=10,<11" },
     { name = "cmeel-urdfdom", marker = "extra == 'placo'", specifier = ">=4,<5" },
+    { name = "gstreamer-cli", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
+    { name = "gstreamer-ext-runtime", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
+    { name = "gstreamer-gtk", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
+    { name = "gstreamer-libs", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
+    { name = "gstreamer-plugins", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
+    { name = "gstreamer-plugins-gpl", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
+    { name = "gstreamer-plugins-gpl-restricted", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
+    { name = "gstreamer-plugins-libs", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
+    { name = "gstreamer-plugins-restricted", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
+    { name = "gstreamer-python", marker = "sys_platform != 'linux'", specifier = "<1.28.10" },
     { name = "mujoco", marker = "extra == 'sim'", specifier = ">=3.3.1,<3.4" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "opentelemetry-api", specifier = ">=1.20,<2" },
