@@ -36,6 +36,7 @@ from reachy_mini_bridge.audio import (
     int16_to_float32,
 )
 from reachy_mini_bridge.errors import (
+    AudioInterruptedError,
     BridgeError,
     SoundInterruptedError,
     SpeechInterruptedError,
@@ -505,15 +506,24 @@ def test_exit_stops_playback_even_if_stopping_recording_fails(
         session.audio_input()
 
 
-@pytest.mark.parametrize("verb", ["say", "audio_input", "play_sound"])
+@pytest.mark.parametrize(
+    "verb", ["say", "play_audio", "play_audio_stream", "audio_input", "play_sound"]
+)
 def test_the_session_verbs_require_an_open_session(verb: str, tmp_path: Path) -> None:
     robot = FakeReachyMini()
     session = MediaSession(robot)
     sound = str(_wav(tmp_path, 0.1))
 
+    async def one_chunk() -> AsyncIterator[npt.NDArray[np.float32]]:
+        yield np.zeros(160, dtype=np.float32)
+
     async def call() -> None:
         if verb == "say":
             await session.say("hi", _ToneSynth(16000, chunks=1, block=160))
+        elif verb == "play_audio":
+            await session.play_audio(np.zeros(160, dtype=np.float32), 16000)
+        elif verb == "play_audio_stream":
+            await session.play_audio_stream(one_chunk(), 16000)
         elif verb == "audio_input":
             session.audio_input()  # raised at call time, before any iteration
         else:
@@ -1154,6 +1164,335 @@ async def _pieces(*pieces: str) -> AsyncIterator[str]:
 async def _until(condition: Callable[[], bool]) -> None:
     while not condition():
         await asyncio.sleep(0.001)
+
+
+# --- play_audio / play_audio_stream: audio the caller already has (specs/audio/audio.md
+# "Audio out") ---
+
+
+def _tone(frames: int, level: float = 0.25) -> npt.NDArray[np.float32]:
+    return np.full(frames, level, dtype=np.float32)
+
+
+class _Chunks:
+    """A caller's audio stream: yields ``chunks``, then waits forever unless ``ends``
+    (or raises ``error``); ``closed`` is set when its ``finally`` has run."""
+
+    def __init__(
+        self,
+        chunks: list[Any],
+        *,
+        ends: bool = True,
+        error: Exception | None = None,
+    ) -> None:
+        self.chunks, self.ends, self.error = chunks, ends, error
+        self.closed = False
+
+    async def __call__(self) -> AsyncIterator[Any]:
+        try:
+            for chunk in self.chunks:
+                yield chunk
+            if self.error is not None:
+                raise self.error
+            if not self.ends:
+                await asyncio.Event().wait()
+        finally:
+            self.closed = True
+
+
+def test_play_audio_hands_the_buffer_over_in_pieces_and_returns_when_heard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audio_module, "_PLAY_AUDIO_PIECE_S", 0.05)
+    robot = FakeReachyMini()  # speaker reports 16 kHz
+
+    async def run() -> float:
+        async with _open(MediaSession(robot)) as session:
+            start = time.perf_counter()
+            await session.play_audio(_tone(3520), 16000)  # 0.22 s
+            return time.perf_counter() - start
+
+    assert asyncio.run(run()) >= 0.22
+    # The whole buffer, in order, 50 ms at a time, at the speaker's own rate.
+    assert _pushed_frames(robot) == [800, 800, 800, 800, 320]
+    assert "audio.clear_player" not in _command_names(robot)
+
+
+def test_play_audio_resamples_to_the_speaker_rate() -> None:
+    robot = FakeReachyMini()  # speaker is 16 kHz; the audio is 8 kHz -> upsample x2
+
+    async def run() -> None:
+        async with _open(MediaSession(robot)) as session:
+            await session.play_audio(_tone(1600), 8000)
+
+    asyncio.run(run())
+    total = sum(_pushed_frames(robot))
+    assert 1600 < total <= 3200
+    assert 3200 - total <= 512  # the resampler's one-time warmup only
+
+
+def test_play_audio_plays_the_samples_it_was_given() -> None:
+    robot = FakeReachyMini()
+    pushed: list[npt.NDArray[np.float32]] = []
+    push = robot.media.push_audio_sample
+
+    def record(data: npt.NDArray[np.float32]) -> None:
+        pushed.append(data.copy())
+        push(data)
+
+    robot.media.push_audio_sample = record  # type: ignore[method-assign]
+    ramp = np.linspace(-0.5, 0.5, 800, dtype=np.float32)
+
+    async def run() -> None:
+        async with _open(MediaSession(robot)) as session:
+            await session.play_audio(ramp, 16000)
+
+    asyncio.run(run())
+    (block,) = pushed
+    # Mono fanned out to the speaker's two channels, sample for sample.
+    assert block.shape == (800, 2)
+    assert np.array_equal(block[:, 0], ramp)
+    assert np.array_equal(block[:, 1], ramp)
+
+
+def test_audio_of_no_samples_returns_at_once() -> None:
+    robot = FakeReachyMini()
+
+    async def run() -> float:
+        async with _open(MediaSession(robot)) as session:
+            start = time.perf_counter()
+            await session.play_audio(_tone(0), 16000)
+            await session.play_audio_stream(_Chunks([])(), 16000)
+            await session.play_audio_stream(_Chunks([_tone(0)])(), 16000)
+            return time.perf_counter() - start
+
+    assert asyncio.run(run()) < 0.05
+    assert _pushed_frames(robot) == []
+    assert "audio.clear_player" not in _command_names(robot)
+
+
+@pytest.mark.parametrize(
+    ("samples", "rate", "error", "says"),
+    [
+        (np.zeros(800, dtype=np.int16), 16000, TypeError, "int16_to_float32"),
+        (np.zeros(800, dtype=np.float64), 16000, TypeError, "float64"),
+        ([0.0] * 800, 16000, TypeError, "list"),
+        (np.zeros((800, 2), dtype=np.float32), 16000, ValueError, "downmix_to_mono"),
+        (_tone(800), 0, ValueError, "rate"),
+        (_tone(800), -16000, ValueError, "rate"),
+        (_tone(800), 16000.0, ValueError, "rate"),
+        (_tone(800), True, ValueError, "rate"),
+    ],
+)
+def test_play_audio_refuses_what_is_not_float32_mono_at_a_positive_rate(
+    samples: Any, rate: Any, error: type[Exception], says: str
+) -> None:
+    robot = FakeReachyMini()
+
+    async def run() -> None:
+        async with _open(MediaSession(robot)) as session:
+            with pytest.raises(error, match=says):
+                await session.play_audio(samples, rate)
+            # The session plays on.
+            await session.play_audio(_tone(160), 16000)
+
+    asyncio.run(run())
+    assert _pushed_frames(robot) == [160]  # nothing of the refused audio
+
+
+def test_play_audio_stream_plays_each_chunk_as_it_arrives_and_closes_the_stream() -> (
+    None
+):
+    robot = FakeReachyMini()
+    gate = asyncio.Event()
+    closed = False
+
+    async def chunks() -> AsyncIterator[npt.NDArray[np.float32]]:
+        nonlocal closed
+        try:
+            yield _tone(800)
+            await gate.wait()  # the rest is still being received
+            yield _tone(1600)
+        finally:
+            closed = True
+
+    async def run() -> float:
+        async with _open(MediaSession(robot)) as session:
+            task = asyncio.create_task(session.play_audio_stream(chunks(), 16000))
+            while not _pushed_frames(robot):
+                await asyncio.sleep(0)
+            assert _pushed_frames(robot) == [800]  # heard before the stream ends
+            assert not task.done()
+            start = time.perf_counter()
+            gate.set()
+            await task
+            return time.perf_counter() - start
+
+    assert asyncio.run(run()) >= 0.1  # the last 1600 frames, heard to their end
+    assert _pushed_frames(robot) == [800, 1600]
+    assert closed
+    assert "audio.clear_player" not in _command_names(robot)
+
+
+@pytest.mark.parametrize(
+    ("bad", "error", "says"),
+    [
+        (np.zeros(800, dtype=np.int16), TypeError, "int16_to_float32"),
+        (np.zeros((800, 2), dtype=np.float32), ValueError, "downmix_to_mono"),
+        (b"\x00" * 1600, TypeError, "bytes"),
+    ],
+)
+def test_a_chunk_in_another_format_ends_the_stream_flushed_and_closed(
+    bad: Any, error: type[Exception], says: str
+) -> None:
+    robot = FakeReachyMini()
+    stream = _Chunks([_tone(800), bad, _tone(800)])
+
+    async def run() -> None:
+        async with _open(MediaSession(robot)) as session:
+            with pytest.raises(error, match=says):
+                await session.play_audio_stream(stream(), 16000)
+
+    asyncio.run(run())
+    assert _pushed_frames(robot) == [800]  # the bad chunk and what follows: not played
+    assert _clear_after_first_push(robot)
+    assert stream.closed
+
+
+def test_a_failing_chunk_stream_propagates_flushed_and_closed() -> None:
+    robot = FakeReachyMini()
+    stream = _Chunks([_tone(800)], error=ConnectionError("the server hung up"))
+
+    async def run() -> None:
+        async with _open(MediaSession(robot)) as session:
+            with pytest.raises(ConnectionError, match="the server hung up"):
+                await session.play_audio_stream(stream(), 16000)
+
+    asyncio.run(run())
+    assert stream.closed
+    assert _clear_after_first_push(robot)
+
+
+def test_a_cancelled_play_audio_stream_flushes_closes_the_stream_and_keeps_the_session() -> (
+    None
+):
+    robot = FakeReachyMini()
+    stream = _Chunks([_tone(800)], ends=False)  # more audio is still to come
+
+    async def run() -> None:
+        async with _open(MediaSession(robot)) as session:
+            task = asyncio.create_task(session.play_audio_stream(stream(), 16000))
+            while not _pushed_frames(robot):
+                await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert stream.closed
+            await session.say("next", _ToneSynth(16000, chunks=1, block=160))
+
+    asyncio.run(run())
+    assert _clear_after_first_push(robot)
+    assert _pushed_frames(robot) == [800, 160]
+
+
+def test_a_play_audio_cancelled_while_it_is_heard_flushes_and_keeps_the_session() -> (
+    None
+):
+    robot = FakeReachyMini()
+
+    async def run() -> float:
+        async with _open(MediaSession(robot)) as session:
+            task = asyncio.create_task(session.play_audio(_tone(16000), 16000))  # 1 s
+            while not _pushed_frames(robot):
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
+            assert not task.done()  # queued at once, still being heard
+            start = time.perf_counter()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            elapsed = time.perf_counter() - start
+            await session.play_audio(_tone(160), 16000)
+            return elapsed
+
+    assert asyncio.run(run()) < 0.2  # stopped at the cancel, not a second later
+    assert _clear_after_first_push(robot)
+    assert _pushed_frames(robot) == [16000, 160]
+
+
+def test_play_audio_stream_refuses_an_array_a_sync_iterable_and_a_bad_rate() -> None:
+    robot = FakeReachyMini()
+
+    async def run() -> None:
+        async with _open(MediaSession(robot)) as session:
+            with pytest.raises(TypeError, match="use play_audio"):
+                await session.play_audio_stream(cast("Any", _tone(800)), 16000)
+            with pytest.raises(TypeError, match="list"):
+                await session.play_audio_stream(cast("Any", [_tone(800)]), 16000)
+            with pytest.raises(ValueError, match="rate"):
+                await session.play_audio_stream(_Chunks([_tone(800)])(), 0)
+
+    asyncio.run(run())
+    assert _pushed_frames(robot) == []
+
+
+def test_the_four_verbs_share_one_slot_and_each_raises_its_own_error() -> None:
+    robot = FakeReachyMini()
+
+    async def run() -> None:
+        async with _open(MediaSession(robot)) as session:
+            # A say takes over from audio being played: the audio's call raises the
+            # slot's error, which is not the speech one.
+            stream = _Chunks([_tone(400)], ends=False)
+            audio = asyncio.create_task(session.play_audio_stream(stream(), 16000))
+            while not _pushed_frames(robot):
+                await asyncio.sleep(0)
+            speech = asyncio.create_task(session.say("hi", _StallingSynth()))
+            with pytest.raises(AudioInterruptedError) as interrupted:
+                await audio
+            assert not isinstance(interrupted.value, SpeechInterruptedError)
+            assert "play_audio_stream" in str(interrupted.value)
+            assert stream.closed
+            while len(_pushed_frames(robot)) < 2:
+                await asyncio.sleep(0)
+            # Audio takes over from the say: the say raises the speech error, which
+            # `except AudioInterruptedError` catches too.
+            whole = asyncio.create_task(session.play_audio(_tone(16000), 16000))
+            with pytest.raises(SpeechInterruptedError):
+                await speech
+            assert issubclass(SpeechInterruptedError, AudioInterruptedError)
+            while len(_pushed_frames(robot)) < 3:
+                await asyncio.sleep(0)
+            # And audio from audio.
+            await session.play_audio(_tone(240), 16000)
+            with pytest.raises(AudioInterruptedError, match="play_audio "):
+                await whole
+
+    asyncio.run(run())
+    names = _command_names(robot)
+    assert names.count("audio.clear_player") == 3  # once per interruption
+    assert _pushed_frames(robot) == [400, 800, 16000, 240]
+
+
+def test_a_sound_file_plays_over_play_audio_without_interrupting_it(
+    tmp_path: Path,
+) -> None:
+    robot = FakeReachyMini()
+    sound = str(_wav(tmp_path, 0.1))
+
+    async def run() -> None:
+        async with _open(MediaSession(robot)) as session:
+            audio = asyncio.create_task(session.play_audio(_tone(4800), 16000))  # 0.3 s
+            while not _pushed_frames(robot):
+                await asyncio.sleep(0)
+            await session.play_sound(sound)
+            assert not audio.done()
+            await audio
+
+    asyncio.run(run())
+    names = _command_names(robot)
+    assert "media.play_sound" in names
+    assert "audio.clear_player" not in names
 
 
 # --- sound files (specs/audio/audio.md "Sound files") ---

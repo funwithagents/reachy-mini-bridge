@@ -32,6 +32,7 @@ One tracer, named `reachy_mini_bridge`. One span per call of each of these verbs
 | Span | Verb | Covers |
 |---|---|---|
 | `reachy_mini_bridge.say` | `say`, `say_stream` | the call, to the estimated end of playback plus the tail margin ([audio.md](../audio/audio.md) "Completion") |
+| `reachy_mini_bridge.play_audio` | `play_audio`, `play_audio_stream` | the call, to the estimated end of playback plus the tail margin, as for `say` ([audio.md](../audio/audio.md) "Audio out") |
 | `reachy_mini_bridge.play_emotion` | `play_emotion` | the call, to the end of the trajectory |
 | `reachy_mini_bridge.play_sound` | `play_sound` | the call, to the end of the file plus the tail margin |
 | `reachy_mini_bridge.set_motors_state` | `set_motors_state` | the call |
@@ -51,6 +52,8 @@ An event marks a moment inside the call. Each is stamped once per span, at the m
 | `say` | `first_text` | the first non-empty piece of text arrived from the text stream (`say_stream` only) |
 | `say` | `first_push` | the first audio was handed to the speaker (`media.push_audio_sample`): **the utterance's effect start** |
 | `say` | `playback_ended` | the estimated end of what was heard — the playback tracker's end, before the tail margin; present when the utterance played to its end |
+| `play_audio` | `first_push` | the first audio was handed to the speaker: **the audio's effect start** |
+| `play_audio` | `playback_ended` | the estimated end of what was heard, before the tail margin; present when the audio played to its end |
 | `play_emotion` | `queued` | the move was handed to the motion loop; before it, the call checked the motors, loaded the emotions library (a download on the first call of a machine) and paused wobbling |
 | `play_emotion` | `motion_started` | the loop took the move out of its queue and began the blend into its start pose: **the emotion's effect start** — the robot begins to move here |
 | `play_emotion` | `trajectory_started` | the blend ended and the recorded move began, with its sound |
@@ -58,7 +61,7 @@ An event marks a moment inside the call. Each is stamped once per span, at the m
 | `play_sound` | `sound_started` | the file player started the file: **the sound's effect start** |
 | `play_sound` | `playback_ended` | the estimated end of what was heard — the file's duration after its start, before the tail margin; present when the file played to its end |
 
-A step the call did not reach has no event: a `say` cancelled before any audio has no `first_push`, a sound file replaced or cancelled has no `playback_ended`, an emotion cancelled in the queue has `queued` alone. `set_motors_state` and the head-tracking verbs have no event — their span's start and end are what there is to know; the head turns toward a face when one is seen, which belongs to no call.
+A step the call did not reach has no event: a `say` or a `play_audio_stream` cancelled before any audio has no `first_push`, a sound file replaced or cancelled has no `playback_ended`, an emotion cancelled in the queue has `queued` alone. `set_motors_state` and the head-tracking verbs have no event — their span's start and end are what there is to know; the head turns toward a face when one is seen, which belongs to no call.
 
 The three loop events of an emotion are stamped by the motion loop at the tick that took the step — the tick's own time, so `motion_started` of a call queued behind another equals the `trajectory_ended` of the one before it — and placed on the span by the bridge when the call ends.
 
@@ -67,10 +70,10 @@ The three loop events of an emotion are stamped by the motion loop at the tick t
 | Attribute | On | Value |
 |---|---|---|
 | `reachy_mini_bridge.outcome` | every span | how the call ended (below) |
-| `reachy_mini_bridge.input` | `say` | `"text"` for `say`, `"text_stream"` for `say_stream` |
+| `reachy_mini_bridge.input` | `say`, `play_audio` | `"text"` for `say`, `"text_stream"` for `say_stream`; `"audio"` for `play_audio`, `"audio_stream"` for `play_audio_stream` |
 | `reachy_mini_bridge.synthesizer` | `say` | the synthesizer's class name |
 | `reachy_mini_bridge.streamed` | `say` | `true` when the text is synthesized as it arrives (a `say_stream` through a `StreamingSpeechSynthesizer`); `false` for `say` and for a `say_stream` that speaks the whole text once the stream ends |
-| `reachy_mini_bridge.audio_seconds` | `say`, `play_sound` | `say`: the duration of the audio handed to the speaker, up to the call's end; `play_sound`: the file's duration |
+| `reachy_mini_bridge.audio_seconds` | `say`, `play_audio`, `play_sound` | `say` and `play_audio`: the duration of the audio handed to the speaker, up to the call's end; `play_sound`: the file's duration |
 | `reachy_mini_bridge.emotion` | `play_emotion` | the name asked for |
 | `reachy_mini_bridge.sound_file` | `play_sound` | the file asked for, as given |
 | `reachy_mini_bridge.motors_state` | `set_motors_state` | the state asked for |
@@ -80,7 +83,7 @@ The three loop events of an emotion are stamped by the motion loop at the tick t
 **The outcome** is one of four values, and a span ends with one on every way out of the call:
 
 - `completed` — the call returned.
-- `interrupted` — a newer call took over: a `say` replaced by a later `say` or `say_stream` (`SpeechInterruptedError`), a sound file replaced by a later one (`SoundInterruptedError`). The span's status stays unset: the newest winning is the designed behaviour ([bridge.md](bridge.md) "Cancellation").
+- `interrupted` — a newer call took over: an utterance replaced by a later one — any of `say`, `say_stream`, `play_audio`, `play_audio_stream` (`AudioInterruptedError`, and `SpeechInterruptedError`, its subclass) — a sound file replaced by a later one (`SoundInterruptedError`). The span's status stays unset: the newest winning is the designed behaviour ([bridge.md](bridge.md) "Cancellation").
 - `cancelled` — the awaiting task was cancelled. It is the call's outcome: an instant verb's accepted command still completes ([bridge.md](bridge.md) "Cancellation"), so a cancelled `set_motors_state` span says the caller stopped waiting, and the motors' state is read with `get_motors_state`.
 - `failed` — any other exception, recorded on the span (`record_exception`) with the status `ERROR`.
 

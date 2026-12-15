@@ -29,6 +29,7 @@ import pytest
 from reachy_mini_bridge.audio import TTSEngineSynthesizer
 from reachy_mini_bridge.bridge import ReachyMiniBridge
 from reachy_mini_bridge.errors import (
+    AudioInterruptedError,
     SpeechInterruptedError,
 )
 from reachy_mini_bridge.motion import (
@@ -238,6 +239,71 @@ def test_a_new_say_interrupts_the_one_playing(live_bridge: LiveBridge) -> None:
     assert 0.5 <= total < 1.5
 
 
+def _tone(seconds: float, rate: int, amplitude: float = 0.1) -> npt.NDArray[np.float32]:
+    return np.full(round(seconds * rate), amplitude, dtype=np.float32)
+
+
+async def _tone_chunks(
+    seconds: float, rate: int, *, then_stall: bool = False
+) -> AsyncIterator[npt.NDArray[np.float32]]:
+    """`seconds` of tone in 100 ms chunks, handed over as fast as they are taken."""
+    for _ in range(round(seconds * 10)):
+        yield _tone(0.1, rate)
+    if then_stall:
+        await asyncio.Event().wait()
+
+
+def test_play_audio_and_its_stream_complete_after_the_audio_has_played(
+    live_bridge: LiveBridge,
+) -> None:
+    """`play_audio` and `play_audio_stream` span the playback (specs/audio/audio.md
+    "Audio out"): one second of audio, handed over at once and at 24 kHz — a rate the
+    speaker does not have, so the sink resamples it — takes one second."""
+    bridge, _caps = live_bridge
+
+    start = time.perf_counter()
+    live_bridge.run(bridge.play_audio(_tone(1.0, 24000), 24000))
+    whole = time.perf_counter() - start
+    start = time.perf_counter()
+    live_bridge.run(bridge.play_audio_stream(_tone_chunks(1.0, 24000), 24000))
+    streamed = time.perf_counter() - start
+
+    assert 1.0 <= whole < 2.0
+    assert 1.0 <= streamed < 2.0
+
+
+def test_a_say_takes_the_slot_from_a_play_audio_stream(live_bridge: LiveBridge) -> None:
+    """The four verbs share one slot and the newest wins (specs/audio/audio.md "One
+    utterance at a time"): the stream in flight ends at once with
+    AudioInterruptedError, closed, and the `say` plays in full."""
+    bridge, _caps = live_bridge
+    closed = False
+
+    async def stream() -> AsyncIterator[npt.NDArray[np.float32]]:
+        nonlocal closed
+        try:
+            async for chunk in _tone_chunks(2.0, 16000, then_stall=True):
+                yield chunk
+        finally:
+            closed = True
+
+    async def scenario() -> tuple[float, float]:
+        audio = asyncio.create_task(bridge.play_audio_stream(stream(), 16000))
+        await asyncio.sleep(0.3)
+        t0 = time.perf_counter()
+        say = asyncio.create_task(bridge.say("ignored", _ToneSynth(seconds=0.5)))
+        with pytest.raises(AudioInterruptedError):
+            await audio
+        interrupted_after = time.perf_counter() - t0
+        await say
+        return interrupted_after, time.perf_counter() - t0
+
+    interrupted_after, total = live_bridge.run(scenario())
+    assert interrupted_after < 0.3
+    assert closed
+    assert 0.5 <= total < 1.5
+
+
 def test_play_sound_spans_the_file_and_a_cancel_stops_it(
     live_bridge: LiveBridge,
 ) -> None:
@@ -365,6 +431,38 @@ def test_wobbling_is_on_by_default_and_sways_the_head(
     assert from_neutral < REST_FROM_NEUTRAL_DEG, (
         f"head came to rest {from_neutral:.2f} deg from neutral: a sway frozen mid-swing?"
     )
+
+
+@pytest.mark.requires("motion")
+def test_play_audio_sways_the_head_as_a_say_does(live_bridge: LiveBridge) -> None:
+    """The wobbler follows what is heard, not what kind of audio it is
+    (specs/audio/audio.md "Audio out", "Named for audio, not speech"): the loud tone
+    that sways the head through `say` sways it through `play_audio` too."""
+    bridge, _caps = live_bridge
+    robot: Any = bridge.robot
+
+    async def scenario() -> float:
+        await bridge.set_wobbling(True)
+        await bridge.set_idle("hold")  # isolate the wobble from breathing's own sway
+        await asyncio.sleep(BLEND_S + 0.5)
+        try:
+            start = await _still_head_pose(bridge)
+            audio = asyncio.create_task(
+                bridge.play_audio(_tone(1.5, 16000, amplitude=0.25), 16000)
+            )
+            peak = 0.0
+            while not audio.done():
+                pose = await asyncio.to_thread(robot.get_current_head_pose)
+                peak = max(peak, _head_deviation_deg(start, pose))
+                await asyncio.sleep(0.05)
+            await audio
+            return peak
+        finally:
+            await bridge.set_idle("breathing")
+
+    peak = live_bridge.run(scenario())
+    print(f"\n[e2e] play_audio, wobble on: peak {peak:.2f} deg")
+    assert peak > 1.0, f"head did not sway (peak deviation {peak:.2f} deg)"
 
 
 @pytest.mark.requires("motion")

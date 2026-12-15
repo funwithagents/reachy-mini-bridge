@@ -1,6 +1,6 @@
 # Audio — a voice, speech, sound files, the microphone
 
-How to make the robot talk and listen through the bridge: setting up the default voice, bringing your own synthesizer, what `say` and `play_sound` guarantee, speaking a reply while it is still being generated (`say_stream`), head wobbling, and feeding the robot's echo-cancelled microphone to your own speech recognizer. Contracts: [../reference/api.md](../reference/api.md); design: [specs/audio/audio.md](../../specs/audio/audio.md).
+How to make the robot talk and listen through the bridge: setting up the default voice, bringing your own synthesizer, what `say` and `play_sound` guarantee, speaking a reply while it is still being generated (`say_stream`), playing audio you already have (`play_audio`, `play_audio_stream`), head wobbling, and feeding the robot's echo-cancelled microphone to your own speech recognizer. Contracts: [../reference/api.md](../reference/api.md); design: [specs/audio/audio.md](../../specs/audio/audio.md).
 
 ## The one media session
 
@@ -20,7 +20,7 @@ The bridge resamples whatever rate arrives to the speaker's 16 kHz and fans mono
 
 - **It returns when the robot has finished speaking** — not when the audio was queued. Upstream's speaker queues without pacing and synthesis runs faster than real time, so the bridge estimates the queued audio's end on the wall clock and waits for it plus a 100 ms margin. It is an estimate, identical on every backend, not a measurement at the speaker.
 - **Cancelling it silences the speaker at once.** Cancel the task awaiting `say` and the queued audio is flushed, the head wobbler reset; `say` either plays the whole utterance or stops the speaker before handing control back. This is barge-in: your ASR hears the person, you cancel `say`.
-- **The newest `say` wins.** A `say` called while another is in flight interrupts it: the speaker is flushed and the interrupted call raises `SpeechInterruptedError` in its own task; the new utterance plays from silence. Serialise your own `say` calls if you want them queued.
+- **The newest `say` wins.** A `say` called while another is in flight — or while `play_audio` is playing, below — interrupts it: the speaker is flushed and the interrupted call raises `SpeechInterruptedError` in its own task; the new utterance plays from silence. Serialise your own `say` calls if you want them queued.
 - **It needs a running session** and a synthesizer, and raises `BridgeError` otherwise. It needs no motors.
 - **The fake keeps the timing**: `say` on `"fake"` takes the utterance's duration, so turn-taking logic tested against the fake behaves as on a robot.
 
@@ -40,9 +40,48 @@ The pieces are joined as they are, with nothing inserted between them — a mode
 
 Everything `say` guarantees holds, and the newest utterance wins across both verbs — a `say` interrupts a `say_stream` and the reverse. The text stream belongs to the utterance: when `say_stream` returns or raises — finished, cancelled, interrupted — the bridge has closed it, so your generator's `finally` runs and the request behind it can stop. An exception your stream raises comes out of `say_stream` unchanged, the speaker silenced. Text that arrives slower than speech is heard with pauses. `say_stream` takes async iterables only; a `str` raises `TypeError` (use `say`).
 
+## Playing audio you already have — `play_audio`, `play_audio_stream`
+
+Sometimes you hold the audio, not the text: a speech-to-speech server sends you its voice, or you generated or decoded a clip yourself. `play_audio(samples, rate)` plays it through the path `say` uses — resampled to the speaker's rate, inside the robot's echo cancellation, the head wobbling to it — with no synthesizer involved:
+
+```python
+import numpy as np
+
+rate = 24000
+t = np.arange(rate) / rate  # one second
+samples = (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+
+await bridge.play_audio(samples, rate)  # returns when it has been heard
+```
+
+`samples` is a numpy array of **float32 mono in [-1, 1], shape `(n,)`**. Most servers send int16 PCM: convert it with `int16_to_float32` (and several channels with `downmix_to_mono`). Both verbs check this and raise rather than play noise.
+
+`play_audio_stream(chunks, rate)` is the same for audio that arrives over time. Give it an async iterable of arrays and each is played as it comes:
+
+```python
+from reachy_mini_bridge.audio import int16_to_float32
+
+
+async def server_audio():  # e.g. the audio deltas of a realtime session
+    async for pcm in incoming_pcm_chunks():  # bytes, int16 little-endian
+        yield int16_to_float32(np.frombuffer(pcm, dtype=np.int16))
+
+
+await bridge.play_audio_stream(server_audio(), 16000)
+```
+
+What `say` guarantees, these two guarantee:
+
+- **They return when the audio has been heard**, and **cancelling silences the speaker at once**.
+- **They take `say`'s place.** The robot plays one utterance at a time across `say`, `say_stream`, `play_audio` and `play_audio_stream`, and the newest wins. An interrupted `play_audio` or `play_audio_stream` raises `AudioInterruptedError`; `SpeechInterruptedError`, what an interrupted `say` raises, is a subclass of it, so one `except AudioInterruptedError` covers the four.
+- **The stream is the call's.** When `play_audio_stream` returns or raises, the bridge has closed your stream, so your generator's `finally` runs; an exception it raises comes out unchanged, the speaker silenced.
+- **A sound file still plays over them.** `play_sound` uses the robot's separate file player (below).
+
+Audio that arrives faster than real time is queued on the robot at once, and the bridge does not report how much of a cut call was heard. If you must know that position — a speech-to-speech client reports it to its server — keep a clock of your own beside the call.
+
 ## Sound files
 
-`play_sound(file)` plays a sound file on the robot's own file player and returns when it has been heard (the file's duration plus the same margin). The argument is **a path on this machine**, or else **the name of one of the SDK's built-in sounds** (`"wake_up.wav"`, looked up in `reachy_mini`'s assets directory) — in that order; a name that is neither raises `FileNotFoundError`, a file whose duration cannot be read `ValueError`, both before anything plays. The player holds **one file at a time, the newest wins**, and the library's recorded emotions carry a sound each: a `play_sound` during an emotion silences the emotion's sound (the move plays on), and an emotion starting during your `play_sound` replaces it — your call raises `SoundInterruptedError`. Speech and a sound file coexist, mixed at the speaker. Cancelling `play_sound` stops the file.
+`play_sound(file)` plays a sound file on the robot's own file player and returns when it has been heard (the file's duration plus the same margin). The argument is **a path on this machine**, or else **the name of one of the SDK's built-in sounds** (`"wake_up.wav"`, looked up in `reachy_mini`'s assets directory) — in that order; a name that is neither raises `FileNotFoundError`, a file whose duration cannot be read `ValueError`, both before anything plays. The player holds **one file at a time, the newest wins**, and the library's recorded emotions carry a sound each: a `play_sound` during an emotion silences the emotion's sound (the move plays on), and an emotion starting during your `play_sound` replaces it — your call raises `SoundInterruptedError`. Speech — or audio played with `play_audio` — and a sound file coexist, mixed at the speaker. Cancelling `play_sound` stops the file.
 
 ## Head wobbling
 

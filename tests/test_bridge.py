@@ -52,6 +52,7 @@ from reachy_mini_bridge.config import (
 )
 from reachy_mini_bridge.daemon import DaemonInfo
 from reachy_mini_bridge.errors import (
+    AudioInterruptedError,
     BridgeError,
     ConfigError,
     GravityCompensationUnsupportedError,
@@ -194,6 +195,7 @@ def test_package_front_door_drives_the_fake() -> None:
 
     assert set(rmb.__all__) == {
         "ApproachSettings",
+        "AudioInterruptedError",
         "BaseFollowingSettings",
         "BridgeError",
         "CameraFrame",
@@ -3099,6 +3101,90 @@ def test_a_new_say_interrupts_the_one_playing_and_the_session_plays_on() -> None
 
     names = asyncio.run(run())
     assert names.count("audio.clear_player") == 1  # the first's audio flushed, once
+
+
+def _pushed(bridge: ReachyMiniBridge) -> list[int]:
+    return [
+        args["frames"]
+        for name, args in _fake(bridge).commands
+        if name == "media.push_audio_sample"
+    ]
+
+
+async def _audio_chunks(
+    *frames: int, then_stall: bool = False
+) -> AsyncIterator[npt.NDArray[np.float32]]:
+    for count in frames:
+        yield np.full(count, 0.1, dtype=np.float32)
+    if then_stall:
+        await asyncio.Event().wait()
+
+
+def test_play_audio_needs_a_session_and_no_synthesizer() -> None:
+    samples = np.full(1600, 0.1, dtype=np.float32)  # 0.1 s at 16 kHz
+
+    async def run() -> tuple[float, list[int]]:
+        bridge = ReachyMiniBridge("fake")  # no `tts` block, no synthesizer
+        with pytest.raises(BridgeError):
+            await bridge.play_audio(samples, 16000)
+        async with bridge:
+            start = time.perf_counter()
+            await bridge.play_audio(samples, 16000)
+            await bridge.play_audio_stream(_audio_chunks(800, 800), 16000)
+            return time.perf_counter() - start, _pushed(bridge)
+
+    elapsed, pushed = asyncio.run(run())
+    assert pushed == [1600, 800, 800]
+    assert elapsed >= 0.2  # each call returned once its audio had been heard
+
+
+@pytest.mark.parametrize("verb", ["play_audio", "play_audio_stream"])
+def test_cancelling_play_audio_stops_the_audio_and_the_session_plays_on(
+    verb: str,
+) -> None:
+    async def run() -> tuple[float, list[str], list[int]]:
+        async with ReachyMiniBridge("fake") as bridge:
+            if verb == "play_audio":
+                call = bridge.play_audio(np.full(16000, 0.1, dtype=np.float32), 16000)
+            else:
+                call = bridge.play_audio_stream(
+                    _audio_chunks(16000, then_stall=True), 16000
+                )
+            task = asyncio.create_task(call)
+            while not _pushed(bridge):
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.05)  # mid-flight: one second of audio is queued
+            start = time.perf_counter()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            stopped_in = time.perf_counter() - start
+            await bridge.say("after", _ToneSynth())
+            return stopped_in, _command_names(bridge), _pushed(bridge)
+
+    stopped_in, names, pushed = asyncio.run(run())
+    assert stopped_in < 0.2
+    flush = names.index("audio.clear_player")
+    assert names.index("media.push_audio_sample") < flush  # the queued audio, flushed
+    assert pushed == [16000, 400]  # and the say after it played
+
+
+def test_a_say_takes_the_slot_from_play_audio_which_raises_the_audio_error() -> None:
+    async def run() -> list[str]:
+        async with ReachyMiniBridge("fake") as bridge:
+            audio = asyncio.create_task(
+                bridge.play_audio(np.full(16000, 0.1, dtype=np.float32), 16000)
+            )
+            while not _pushed(bridge):
+                await asyncio.sleep(0)
+            await bridge.say("now", _ToneSynth())
+            with pytest.raises(AudioInterruptedError) as interrupted:
+                await audio
+            assert not isinstance(interrupted.value, SpeechInterruptedError)
+            return _command_names(bridge)
+
+    names = asyncio.run(run())
+    assert names.count("audio.clear_player") == 1
 
 
 @pytest.mark.parametrize("state", ["disabled", "gravity_compensation"])

@@ -21,7 +21,7 @@ from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 from opentelemetry.util.types import AttributeValue
 
-from .errors import SoundInterruptedError, SpeechInterruptedError
+from .errors import AudioInterruptedError, SoundInterruptedError
 
 __all__ = [
     "ATTR_AUDIO_SECONDS",
@@ -42,6 +42,7 @@ __all__ = [
     "EVENT_SOUND_STARTED",
     "EVENT_TRAJECTORY_ENDED",
     "EVENT_TRAJECTORY_STARTED",
+    "SPAN_PLAY_AUDIO",
     "SPAN_PLAY_EMOTION",
     "SPAN_PLAY_SOUND",
     "SPAN_SAY",
@@ -61,6 +62,7 @@ __all__ = [
 TRACER_NAME = "reachy_mini_bridge"
 
 SPAN_SAY = "reachy_mini_bridge.say"
+SPAN_PLAY_AUDIO = "reachy_mini_bridge.play_audio"
 SPAN_PLAY_EMOTION = "reachy_mini_bridge.play_emotion"
 SPAN_PLAY_SOUND = "reachy_mini_bridge.play_sound"
 SPAN_SET_MOTORS_STATE = "reachy_mini_bridge.set_motors_state"
@@ -176,7 +178,7 @@ class VerbSpan:
             self._ended = True
             if exc is None:
                 outcome = "completed"
-            elif isinstance(exc, SpeechInterruptedError | SoundInterruptedError):
+            elif isinstance(exc, AudioInterruptedError | SoundInterruptedError):
                 outcome = "interrupted"
             elif isinstance(exc, asyncio.CancelledError):
                 outcome = "cancelled"

@@ -27,7 +27,11 @@ from reachy_mini_bridge.config import (
     ReachyMiniConfig,
     TrackingSettings,
 )
-from reachy_mini_bridge.errors import SoundInterruptedError, SpeechInterruptedError
+from reachy_mini_bridge.errors import (
+    AudioInterruptedError,
+    SoundInterruptedError,
+    SpeechInterruptedError,
+)
 from reachy_mini_bridge.face_detection import PixelFace
 from reachy_mini_bridge.fake_reachy_mini import FakeReachyMini
 from reachy_mini_bridge.motion import BLEND_S
@@ -578,6 +582,130 @@ def test_a_verb_that_only_reads_state_opens_no_span(
     assert spans.get_finished_spans() == ()
 
 
+# --- play_audio --------------------------------------------------------------------
+
+
+def _tone(seconds: float) -> npt.NDArray[np.float32]:
+    return np.full(int(RATE * seconds), 0.2, dtype=np.float32)
+
+
+async def _tones(
+    *seconds: float, delay: float = 0.0, then_stall: bool = False
+) -> AsyncIterator[npt.NDArray[np.float32]]:
+    for duration in seconds:
+        await asyncio.sleep(delay)
+        yield _tone(duration)
+    if then_stall:
+        await asyncio.Event().wait()
+
+
+def test_play_audio_is_one_span_with_its_first_push_and_playback_end(
+    spans: InMemorySpanExporter,
+) -> None:
+    async def run() -> int:
+        async with ReachyMiniBridge("fake") as bridge:
+            with trace.get_tracer("caller").start_as_current_span("command") as parent:
+                await bridge.play_audio(_tone(TONE_S), RATE)
+            return parent.get_span_context().span_id
+
+    parent_id = asyncio.run(run())
+    span = _one(spans, tracing.SPAN_PLAY_AUDIO)
+    events = _events(span)
+
+    assert span.name == "reachy_mini_bridge.play_audio"
+    assert span.parent is not None and span.parent.span_id == parent_id
+    assert list(events) == [tracing.EVENT_FIRST_PUSH, tracing.EVENT_PLAYBACK_ENDED]
+    played = events[tracing.EVENT_PLAYBACK_ENDED] - events[tracing.EVENT_FIRST_PUSH]
+    assert played == pytest.approx(TONE_S * NS, abs=0.05 * NS)
+    assert _end(span) >= events[tracing.EVENT_PLAYBACK_ENDED]
+    assert _attr(span, tracing.ATTR_INPUT) == "audio"
+    assert _attr(span, tracing.ATTR_AUDIO_SECONDS) == pytest.approx(TONE_S)
+    # No synthesizer took part, and the say's attributes are not claimed.
+    assert _attr(span, tracing.ATTR_SYNTHESIZER) is None
+    assert _attr(span, tracing.ATTR_STREAMED) is None
+    assert _outcome(span) == "completed"
+
+
+def test_play_audio_stream_stamps_the_first_push_when_the_first_chunk_arrives(
+    spans: InMemorySpanExporter,
+) -> None:
+    async def run() -> None:
+        async with ReachyMiniBridge("fake") as bridge:
+            await bridge.play_audio_stream(
+                _tones(TONE_S / 2, TONE_S / 2, delay=SILENCE_S), RATE
+            )
+
+    asyncio.run(run())
+    span = _one(spans, tracing.SPAN_PLAY_AUDIO)
+    events = _events(span)
+
+    assert list(events) == [tracing.EVENT_FIRST_PUSH, tracing.EVENT_PLAYBACK_ENDED]
+    # The stream's wait before its first chunk is before the push.
+    first_push = events[tracing.EVENT_FIRST_PUSH]
+    assert first_push - _start(span) >= SILENCE_S * NS - EARLY_NS
+    assert _attr(span, tracing.ATTR_INPUT) == "audio_stream"
+    assert _attr(span, tracing.ATTR_AUDIO_SECONDS) == pytest.approx(TONE_S)
+    assert _outcome(span) == "completed"
+
+
+def test_a_cancelled_play_audio_stream_ends_its_span_cancelled(
+    spans: InMemorySpanExporter,
+) -> None:
+    async def run() -> None:
+        async with ReachyMiniBridge("fake") as bridge:
+            task = asyncio.create_task(
+                bridge.play_audio_stream(_tones(TONE_S / 2, then_stall=True), RATE)
+            )
+            await _speaking(bridge)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+    span = _one(spans, tracing.SPAN_PLAY_AUDIO)
+
+    assert _outcome(span) == "cancelled"
+    assert list(_events(span)) == [tracing.EVENT_FIRST_PUSH]
+    assert _attr(span, tracing.ATTR_AUDIO_SECONDS) == pytest.approx(TONE_S / 2)
+
+
+def test_a_play_audio_interrupted_by_a_say_ends_its_span_interrupted(
+    spans: InMemorySpanExporter,
+) -> None:
+    async def run() -> None:
+        async with ReachyMiniBridge("fake") as bridge:
+            audio = asyncio.create_task(bridge.play_audio(_tone(1.0), RATE))
+            await _speaking(bridge)
+            await bridge.say("now", _SlowSynth())
+            with pytest.raises(AudioInterruptedError):
+                await audio
+
+    asyncio.run(run())
+    audio = _one(spans, tracing.SPAN_PLAY_AUDIO)
+    say = _one(spans, tracing.SPAN_SAY)
+
+    assert _outcome(audio) == "interrupted"
+    assert tracing.EVENT_PLAYBACK_ENDED not in _events(audio)  # never heard to its end
+    assert audio.status.status_code is StatusCode.UNSET
+    assert _outcome(say) == "completed"
+
+
+def test_a_play_audio_given_int16_samples_ends_its_span_failed(
+    spans: InMemorySpanExporter,
+) -> None:
+    async def run() -> None:
+        async with ReachyMiniBridge("fake") as bridge:
+            with pytest.raises(TypeError, match="int16_to_float32"):
+                await bridge.play_audio(np.zeros(800, dtype=np.int16), RATE)  # type: ignore[arg-type]
+
+    asyncio.run(run())
+    span = _one(spans, tracing.SPAN_PLAY_AUDIO)
+
+    assert _outcome(span) == "failed"
+    assert span.status.status_code is StatusCode.ERROR
+    assert tracing.EVENT_FIRST_PUSH not in _events(span)  # nothing was played
+
+
 # --- the span itself ---------------------------------------------------------------
 
 
@@ -586,6 +714,11 @@ def test_a_verb_that_only_reads_state_opens_no_span(
     [
         pytest.param(lambda b: b.say("hello"), id="say"),
         pytest.param(lambda b: b.say_stream(_pieces("hello")), id="say_stream"),
+        pytest.param(lambda b: b.play_audio(_tone(TONE_S), RATE), id="play_audio"),
+        pytest.param(
+            lambda b: b.play_audio_stream(_tones(TONE_S), RATE),
+            id="play_audio_stream",
+        ),
         pytest.param(lambda b: b.play_emotion("happy"), id="play_emotion"),
         pytest.param(lambda b: b.play_sound("wake_up.wav"), id="play_sound"),
     ],
