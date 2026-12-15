@@ -46,7 +46,12 @@ import numpy.typing as npt
 import samplerate
 
 from . import tracing
-from .errors import BridgeError, SoundInterruptedError, SpeechInterruptedError
+from .errors import (
+    AudioInterruptedError,
+    BridgeError,
+    SoundInterruptedError,
+    SpeechInterruptedError,
+)
 from .fake_reachy_mini import FakeReachyMini
 
 if TYPE_CHECKING:
@@ -77,6 +82,10 @@ _CONVERTER = "sinc_best"
 # buffer (50 ms on the GStreamer backend) plus device latency. See specs/audio/audio.md
 # "`say` completes when the utterance has been heard".
 _PLAYBACK_TAIL_S = 0.1
+
+# How much of a whole buffer `play_audio` hands the sink in one step, the event loop
+# yielded to between two. See specs/audio/audio.md "Audio out".
+_PLAY_AUDIO_PIECE_S = 1.0
 
 # Timeout for the one daemon HTTP call the media layer makes (`stop_sound` on webrtc).
 _DAEMON_HTTP_TIMEOUT_S = 2.0
@@ -323,7 +332,7 @@ class MediaSession:
         """
         self._require_open("say")
         tracing.set_attribute(tracing.ATTR_STREAMED, False)
-        await self._utter(lambda: synth.synthesize(text), synth.sample_rate)
+        await self._utter(lambda: synth.synthesize(text), synth.sample_rate, "say")
 
     async def say_stream(
         self, text_stream: AsyncIterable[str], synth: SpeechSynthesizer
@@ -371,22 +380,94 @@ class MediaSession:
 
         failed = True
         try:
-            await self._utter(chunks, synth.sample_rate)
+            await self._utter(chunks, synth.sample_rate, "say_stream")
             failed = False
         finally:
-            await _close_text_stream(source, failed=failed)
+            await _close_stream(source, "say_stream: the text stream", failed=failed)
+
+    async def play_audio(self, samples: npt.NDArray[np.float32], rate: int) -> None:
+        """Play audio the caller already has and wait until it is heard.
+
+        ``samples`` is float32 mono in ``[-1, 1]``, shape ``(n,)``, at ``rate`` Hz —
+        what a :class:`SpeechSynthesizer` yields. It is :meth:`say` after the
+        synthesis, on the same path and in the same slot, so everything ``say``
+        guarantees holds: completes when heard, flushes on an early exit, one
+        utterance at a time across ``say``, ``say_stream``, ``play_audio`` and
+        ``play_audio_stream``, the newest wins (an interrupted ``play_audio`` raises
+        :class:`AudioInterruptedError`). ``TypeError`` for samples that are not
+        float32 (convert int16 PCM with :func:`int16_to_float32`), ``ValueError`` for
+        another shape or a ``rate`` that is not a positive int — before anything
+        plays; :class:`BridgeError` when the session is not open. See
+        specs/audio/audio.md "Audio out".
+        """
+        _check_rate("play_audio", rate)
+        audio = _checked_audio("play_audio", samples)
+        self._require_open("play_audio")
+        # One piece at a time, the loop yielded to between two: resampling a long
+        # buffer in one step would hold it.
+        piece = max(1, int(rate * _PLAY_AUDIO_PIECE_S))
+
+        async def pieces() -> AsyncIterator[npt.NDArray[np.float32]]:
+            for start in range(0, audio.size, piece):
+                yield audio[start : start + piece]
+                await asyncio.sleep(0)
+
+        await self._utter(pieces, rate, "play_audio")
+
+    async def play_audio_stream(
+        self, chunks: AsyncIterable[npt.NDArray[np.float32]], rate: int
+    ) -> None:
+        """Play audio as it arrives from ``chunks`` and wait until it is heard.
+
+        ``chunks`` is an async iterable of arrays in :meth:`play_audio`'s format, each
+        checked as it arrives: one in another format ends the call as any failure
+        does, the speaker flushed. Everything :meth:`play_audio` guarantees holds,
+        and the chunk stream is closed when this returns or raises; its own exception
+        propagates unchanged. ``TypeError`` for a numpy array (use
+        :meth:`play_audio`) or a stream that is not async. See specs/audio/audio.md
+        "Audio out".
+        """
+        if isinstance(chunks, np.ndarray):
+            raise TypeError(
+                "play_audio_stream takes an async iterable of audio chunks; "
+                "use play_audio"
+            )
+        if not isinstance(chunks, AsyncIterable):
+            raise TypeError(
+                "play_audio_stream takes an async iterable of audio chunks, "
+                f"not {type(chunks).__name__}"
+            )
+        _check_rate("play_audio_stream", rate)
+        self._require_open("play_audio_stream")
+        source = chunks.__aiter__()
+
+        async def checked() -> AsyncIterator[npt.NDArray[np.float32]]:
+            async for chunk in source:
+                yield _checked_audio("play_audio_stream", chunk)
+
+        failed = True
+        try:
+            await self._utter(checked, rate, "play_audio_stream")
+            failed = False
+        finally:
+            await _close_stream(
+                source, "play_audio_stream: the chunk stream", failed=failed
+            )
 
     async def _utter(
         self,
         chunks: Callable[[], AsyncIterator[npt.NDArray[np.float32]]],
         rate: int,
+        verb: str,
     ) -> None:
-        """Play one utterance: the newest wins, an early exit leaves the speaker
-        silent (specs/audio/audio.md "TTS out")."""
-        previous, utterance = self._saying, _Utterance()
+        """Play one utterance for ``verb``: the newest wins, an early exit leaves the
+        speaker silent (specs/audio/audio.md "One utterance at a time")."""
+        previous, utterance = self._saying, _Utterance(verb)
         self._saying = utterance
         if previous is not None:
-            _logger.info("say: a new utterance interrupts the one in flight")
+            _logger.info(
+                "%s: a new utterance interrupts the %s in flight", verb, previous.verb
+            )
             previous.interrupted.set()
             self.clear_player()  # the speaker is silent before the new one is queued
         try:
@@ -417,7 +498,7 @@ class MediaSession:
             if work in done:
                 work.result()  # a synthesizer failure propagates
                 return
-            raise SpeechInterruptedError("say was interrupted by a later say")
+            raise utterance.interrupted_error()
         finally:
             for task in (work, interrupted):
                 task.cancel()
@@ -839,22 +920,65 @@ async def _aclose(iterator: object) -> None:
         await aclose()
 
 
-async def _close_text_stream(source: AsyncIterator[str], *, failed: bool) -> None:
-    """Close ``say_stream``'s text stream at the end of its utterance; after a failure
-    its own error is only logged, never hiding the utterance's."""
+async def _close_stream(source: object, what: str, *, failed: bool) -> None:
+    """Close the stream a verb was given (``say_stream``'s text, ``play_audio_stream``'s
+    chunks) at the end of its utterance; after a failure its own error is only logged,
+    never hiding the utterance's. ``what`` names the stream in that line."""
     try:
         await _aclose(source)
     except Exception:
         if not failed:
             raise
-        _logger.warning("say_stream: closing the text stream failed", exc_info=True)
+        _logger.warning("%s failed to close", what, exc_info=True)
+
+
+def _check_rate(verb: str, rate: object) -> None:
+    """``ValueError`` unless ``rate`` is a positive integer number of Hz."""
+    if (
+        isinstance(rate, bool)
+        or not isinstance(rate, int | np.integer)
+        or int(rate) <= 0
+    ):
+        raise ValueError(f"{verb}: rate must be a positive int (Hz), got {rate!r}")
+
+
+def _checked_audio(verb: str, audio: object) -> npt.NDArray[np.float32]:
+    """``audio`` when it is what ``play_audio`` / ``play_audio_stream`` take — float32
+    mono, shape ``(n,)`` — else the error naming the helper that converts it. The
+    audio is the application's, and int16 samples played as float32 are full-scale
+    noise (specs/audio/audio.md "Audio out")."""
+    if not isinstance(audio, np.ndarray):
+        raise TypeError(
+            f"{verb} takes float32 numpy arrays, not {type(audio).__name__}"
+        )
+    if audio.dtype != np.float32:
+        raise TypeError(
+            f"{verb} takes float32 samples in [-1, 1], not {audio.dtype}; "
+            "convert int16 PCM with int16_to_float32"
+        )
+    if audio.ndim != 1:
+        raise ValueError(
+            f"{verb} takes mono audio of shape (n,), not {audio.shape}; "
+            "mix channels down with downmix_to_mono"
+        )
+    return audio
 
 
 class _Utterance:
-    """A ``say`` in flight: set ``interrupted`` and it ends at once."""
+    """An utterance in flight, and the verb that started it: set ``interrupted`` and it
+    ends at once, with that verb's error."""
 
-    def __init__(self) -> None:
+    def __init__(self, verb: str) -> None:
+        self.verb = verb
         self.interrupted = asyncio.Event()
+
+    def interrupted_error(self) -> AudioInterruptedError:
+        """What the interrupted call raises: ``say`` and ``say_stream`` keep
+        ``SpeechInterruptedError``, the audio verbs raise its base."""
+        message = f"{self.verb} was interrupted by a later utterance"
+        if self.verb in ("say", "say_stream"):
+            return SpeechInterruptedError(message)
+        return AudioInterruptedError(message)
 
 
 class _PlaybackTracker:

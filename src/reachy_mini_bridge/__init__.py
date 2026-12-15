@@ -26,6 +26,7 @@ from .config import (
 )
 from .daemon import DaemonInfo
 from .errors import (
+    AudioInterruptedError,
     BridgeError,
     ConfigError,
     GravityCompensationUnsupportedError,
@@ -49,6 +50,7 @@ from .observable import Observable
 
 __all__ = [
     "ApproachSettings",
+    "AudioInterruptedError",
     "BaseFollowingSettings",
     "BridgeError",
     "CameraFrame",

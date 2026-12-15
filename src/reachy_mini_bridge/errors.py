@@ -11,6 +11,7 @@ input data.
 from __future__ import annotations
 
 __all__ = [
+    "AudioInterruptedError",
     "BridgeError",
     "ConfigError",
     "DaemonError",
@@ -46,11 +47,22 @@ class GravityCompensationUnsupportedError(BridgeError):
     """
 
 
-class SpeechInterruptedError(BridgeError):
-    """The ``say`` was interrupted by a later ``say``: the newest call wins, the
-    running utterance is flushed and its call ends with this, in its own task at its
-    next await — the bridge cancels no caller's task (see specs/audio/audio.md "TTS out",
-    specs/core/bridge.md "Cancellation").
+class AudioInterruptedError(BridgeError):
+    """The utterance was interrupted by a later one: ``say``, ``say_stream``,
+    ``play_audio`` and ``play_audio_stream`` share the speaker's one slot for pushed
+    audio, and the newest call wins. The running utterance is flushed and its call ends
+    with this, in its own task at its next await — the bridge cancels no caller's task.
+    An interrupted ``play_audio`` or ``play_audio_stream`` raises this class; an
+    interrupted ``say`` or ``say_stream`` raises :class:`SpeechInterruptedError`, its
+    subclass (see specs/audio/audio.md "One utterance at a time", specs/core/bridge.md
+    "Cancellation").
+    """
+
+
+class SpeechInterruptedError(AudioInterruptedError):
+    """The ``say`` or ``say_stream`` was interrupted by a later utterance — another
+    ``say`` or ``say_stream``, or a ``play_audio`` / ``play_audio_stream``: the
+    :class:`AudioInterruptedError` of the two verbs that speak text.
     """
 
 

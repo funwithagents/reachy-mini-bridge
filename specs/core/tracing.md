@@ -11,7 +11,7 @@ tests:
 
 # Verb tracing (`tracing.py`)
 
-**Status:** Updated
+**Status:** Implemented
 
 ## Purpose
 

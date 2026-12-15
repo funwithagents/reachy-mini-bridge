@@ -1465,6 +1465,40 @@ class ReachyMiniBridge:
             span.set_attribute(tracing.ATTR_SYNTHESIZER, type(chosen).__name__)
             await self._require_media().say_stream(text_stream, chosen)
 
+    async def play_audio(self, samples: npt.NDArray[np.float32], rate: int) -> None:
+        """Play audio you already have through the robot speaker, and wait until it
+        has been heard.
+
+        ``samples`` is a float32 mono numpy array in ``[-1, 1]``, shape ``(n,)``, at
+        ``rate`` Hz — convert int16 PCM with :func:`int16_to_float32`. It is
+        :meth:`say` without the synthesizer (none is needed), with :meth:`say`'s
+        guarantees: completes when heard, cancelling stops the audio, and it takes
+        ``say``'s slot — one utterance at a time across ``say``, ``say_stream``,
+        ``play_audio`` and ``play_audio_stream``, the newest wins, an interrupted
+        ``play_audio`` raising :class:`AudioInterruptedError`. ``TypeError`` for
+        samples that are not float32, ``ValueError`` for another shape or a bad
+        ``rate``, before anything plays. Needs no motors.
+        """
+        with tracing.verb_span(tracing.SPAN_PLAY_AUDIO, {tracing.ATTR_INPUT: "audio"}):
+            await self._require_media().play_audio(samples, rate)
+
+    async def play_audio_stream(
+        self, chunks: AsyncIterable[npt.NDArray[np.float32]], rate: int
+    ) -> None:
+        """Play audio as it arrives — the voice of a speech-to-speech server, played
+        as it is received — and wait until it has been heard.
+
+        ``chunks`` is an async iterable of arrays in :meth:`play_audio`'s format.
+        :meth:`play_audio`'s guarantees hold. The chunk stream is closed when this
+        returns or raises, its own exception propagates unchanged, and a chunk in
+        another format ends the call with the speaker flushed. ``TypeError`` for a
+        numpy array (use :meth:`play_audio`). Needs no motors.
+        """
+        with tracing.verb_span(
+            tracing.SPAN_PLAY_AUDIO, {tracing.ATTR_INPUT: "audio_stream"}
+        ):
+            await self._require_media().play_audio_stream(chunks, rate)
+
     def _resolve_synthesizer(
         self, verb: str, synth: SpeechSynthesizer | None
     ) -> SpeechSynthesizer:
