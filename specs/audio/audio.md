@@ -12,7 +12,7 @@ tests:
 
 # Audio & media session (`audio.py`)
 
-**Status:** Implemented
+**Status:** Updated
 
 ## Purpose
 
@@ -116,7 +116,44 @@ The upstream capability surface we rely on (see [../docs/internals/upstream-sdk-
   - **A synthesizer without streamed text speaks the whole text.** Given a `SpeechSynthesizer` that is not a `StreamingSpeechSynthesizer`, `say_stream` collects the text stream to its end, then plays `synthesize(text)` — every guarantee above holds, the first audio comes only once the text is complete, and one `INFO` line per synthesizer says so. The caller's code is the same whatever the synthesizer: how soon speech starts is the synthesizer's quality. The bridge never cuts the text into sentences itself: segmentation and prosody are the synthesizer's.
   - **Unchanged limits.** No rewind: text pulled from the stream and not yet heard at a cancel is lost, and the bridge reports nothing about how much was spoken. A stream that stalls keeps `say_stream` waiting; the caller's timeout is the cancel.
 
-- **One `say` at a time — the newest wins.** The media session plays one utterance, whichever verb started it (`say` or `say_stream`). A `say` or `say_stream` called while one is in flight — still streaming, or waiting for its queued audio to be heard — interrupts it: the session flushes the speaker (`clear_player`, the wobbler reset with it), logs one `INFO` line, and the interrupted call raises `SpeechInterruptedError` (`errors.py`, a `BridgeError`) in its own task — its synthesizer stream closed, nothing more pushed; the new utterance then plays from a silent speaker. Cancelling the running `say` is unchanged. An interrupted `say` does not flush again (the speaker holds the new utterance's audio). The rule is [bridge.md](../core/bridge.md)'s ("Cancellation": the one way a verb ends another verb's effect).
+- **One utterance at a time — the newest wins.** The media session plays one utterance, whichever verb started it: `say`, `say_stream`, `play_audio` or `play_audio_stream` ("Audio out" below). One of them called while one is in flight — still streaming, or waiting for its queued audio to be heard — interrupts it: the session flushes the speaker (`clear_player`, the wobbler reset with it), logs one `INFO` line, and the interrupted call raises in its own task — its audio stream closed, nothing more pushed; the new utterance then plays from a silent speaker. Cancelling the running call is unchanged. An interrupted call does not flush again (the speaker holds the new utterance's audio). The rule is [bridge.md](../core/bridge.md)'s ("Cancellation": the one way a verb ends another verb's effect).
+
+  **What the interrupted call raises** (`errors.py`): `AudioInterruptedError`, a `BridgeError`, is the error of this slot. An interrupted `play_audio` or `play_audio_stream` raises it; an interrupted `say` or `say_stream` raises `SpeechInterruptedError`, its subclass, as before. So `except AudioInterruptedError` catches the interruption of any of the four, and code written for `say` keeps working unchanged. Which verb took over makes no difference to what is raised.
+
+### Audio out — playing audio the caller already has
+
+A caller sometimes holds the audio itself, not text: the voice of a speech-to-speech server, a clip it generated, a recording it decoded. `say` cannot play it — it takes text — and reaching under the bridge for `media.push_audio_sample` loses what `say` gives: the resample, the completion, the silence on an early exit, the one-utterance rule and the span.
+
+- **Two verbs, the pair `say` / `say_stream` without the synthesizer.**
+
+  ```python
+  await session.play_audio(samples, rate)        # the whole audio, held in memory
+  await session.play_audio_stream(chunks, rate)  # audio that arrives chunk by chunk
+  ```
+
+  `play_audio` is `say` after the synthesis, `play_audio_stream` is `say_stream` after it: both end in the path `say` plays through (resample `rate` to the speaker's, fan out to its channels, `_PlaybackTracker`), so "The robot sink" above holds as written with `rate` in the place of `synth.sample_rate`. Neither needs a synthesizer, so they work on a bridge with no `tts` block.
+
+- **Named for audio, not speech.** Nothing on the speaker path tells speech from other audio: the SDK takes float32 samples, the echo cancellation takes its reference after the mixer, and the head wobbler follows the loudness of whatever is heard (below). The verbs therefore make no claim about what the audio is. `say` stays the verb for text.
+
+- **The format is the synthesizer contract's.** `samples`, and each chunk of `chunks`, is a numpy array of **float32 mono in `[-1, 1]`, shape `(n,)`**, at `rate` Hz — what a `SpeechSynthesizer` yields. `rate` is a positive `int`, fixed for the call. A caller holding int16 PCM calls `int16_to_float32(...)`, and one holding several channels `downmix_to_mono(...)` first ("Conversion helpers").
+
+  **These two verbs check what they are given**, where the synthesizer path trusts its synthesizer: the audio comes from application code, and int16 samples played as float32 are full-scale noise on a real speaker. An array that is not float32 raises `TypeError` naming `int16_to_float32`; one that is not 1-D raises `ValueError` naming `downmix_to_mono`; a `rate` that is not a positive `int` raises `ValueError`. `play_audio` checks before anything plays. `play_audio_stream` checks each chunk as it arrives: a bad chunk ends the call as any failure does, the speaker flushed.
+
+- **Everything `say` guarantees holds**, because it is the same utterance on the same path:
+  - **Completes when heard.** The call returns once the last audio has been heard (the tracker's estimate plus the tail margin). Audio of no samples, or a stream that ends without any, returns at once.
+  - **Exits silent.** Cancelled, or failing — the chunk stream raising, a chunk refused — it flushes the speaker (`clear_player()`, the wobbler reset with it) and re-raises. The stream's own exception propagates unchanged.
+  - **Requires an open session**: `BridgeError` otherwise.
+  - **One span per call** ([tracing.md](../core/tracing.md)): `reachy_mini_bridge.play_audio`, with `first_push` and `playback_ended` stamped as for `say`.
+
+- **`play_audio` hands a long buffer over in pieces.** The whole of `samples` is in memory, but resampling minutes of audio in one step would hold the event loop, so `play_audio` feeds it to the sink one second at a time, yielding to the loop between pieces. What is heard is the same; a cancel takes effect between two pieces.
+
+- **`play_audio_stream` takes an async iterable, and the stream is the call's.** `chunks` is an `AsyncIterable` of arrays. A numpy array raises `TypeError` naming `play_audio` (the mirror of `say_stream` refusing a `str`), and a plain sync iterable is refused for `say_stream`'s reason: consumed on the event loop, a blocking producer would stall the audio. When the call returns or raises — completed, cancelled, interrupted, failed — the stream has been closed: its `aclose()`, when it has one, is awaited, so a caller's async generator runs its `finally` and whatever produces the audio behind it stops. Chunks arriving slower than real time are heard with gaps the tracker already measures; chunks arriving faster are queued on the robot at once, as a fast synthesizer's are.
+
+- **They share `say`'s one slot.** All four verbs push into the robot's single input for pushed audio, so "One utterance at a time" below is one rule for the four: a `say` during a `play_audio` cuts it, and the reverse.
+
+- **A file stays `play_sound`'s.** `play_sound` plays a file on the robot's own file player, mixed with the pushed audio: it plays *over* speech and interrupts none. `play_audio` *takes* the speech slot. There is no file form of `play_audio`: a caller who wants a file to behave as speech decodes it and passes the samples.
+
+- **Not decided here** (open questions 6 to 8): reporting how much was heard when a call is cut, pacing the audio handed to the robot, and playing several pushed streams at once.
 
 ### Sound files — one file player, each file played to its end
 
@@ -212,9 +249,9 @@ Which microphone and speaker the robot has is a property of the robot, not of a 
 
 - **[robot.md](../core/robot.md):** the `media` members listed under Background above are part of the consumed slice `FakeReachyMini` implements (the `AnyReachyMini` union type-checks the calls against it).
 - **[microphone.md](microphone.md):** the mic feed the session binds, starts and stops — the one reader of `get_audio_sample()`, the ring and its subscribers behind `audio_input()`.
-- **[bridge.md](../core/bridge.md):** is async-native because of this layer; `say` / `say_stream` route through this layer's sink over a pluggable `SpeechSynthesizer`, and `play_sound` through its file player; the microphone verbs (`audio_input()` + `mic_sample_rate` / `mic_channels`, and the feed `bridge.mic`) sit alongside perception. No ASR verbs — the caller runs ASR on the exposed stream.
+- **[bridge.md](../core/bridge.md):** is async-native because of this layer; `say` / `say_stream` route through this layer's sink over a pluggable `SpeechSynthesizer`, `play_audio` / `play_audio_stream` through the same sink with the caller's audio, and `play_sound` through its file player; the microphone verbs (`audio_input()` + `mic_sample_rate` / `mic_channels`, and the feed `bridge.mic`) sit alongside perception. No ASR verbs — the caller runs ASR on the exposed stream.
 - **[project.md](../project.md):** `tts-engine` is a base dependency, its providers the `tts-<extra>` extras mirroring tts-engine's; `asr-engine` is not a dependency.
-- **[tracing.md](../core/tracing.md):** each `say`, `say_stream` and `play_sound` is one span; the session stamps `first_text`, `first_push`, `sound_started` and `playback_ended` on the span current in its context, and a synthesizer's own span nests under the utterance's.
+- **[tracing.md](../core/tracing.md):** each `say`, `say_stream`, `play_audio`, `play_audio_stream` and `play_sound` is one span; the session stamps `first_text`, `first_push`, `sound_started` and `playback_ended` on the span current in its context, and a synthesizer's own span nests under the utterance's.
 
 ## Open questions
 
@@ -223,3 +260,6 @@ Which microphone and speaker the robot has is a property of the robot, not of a 
 3. **Full-duplex vs. half-duplex default.** Whether the mic stream is gated (or auto-barge-in armed) while `say` is playing, given AEC quality in practice, is deferred until measured on real hardware.
 4. **DoA / beamforming exposure.** How `get_DoA()` and any beam-steering surface as verbs (and whether they belong here or in [bridge.md](../core/bridge.md) perception) is deferred alongside the perception return-shape question in [bridge.md](../core/bridge.md).
 5. **Local-device dev fallback.** Whether to add an explicit opt-in that plays `say` audio to / reads a mic from local `sounddevice` devices when running against the `fake` backend (audible offline development, no AEC) is deferred until a real need appears; today the fake records pushes and yields synthetic capture.
+6. **How much was heard.** A call that is cut — cancelled, or interrupted — reports nothing about how much of its audio reached the listener. A speech-to-speech client must tell its server that position, and a text agent would record the heard part of a sentence. The bridge owns the speaker and the only clock that can become exact, so the number belongs here; the shape is open. One candidate is for the four verbs to return an awaitable handle that carries the played duration, `await` on it behaving as the call does today. Until then a caller keeps its own clock beside the call, as the bridge's `_PlaybackTracker` does.
+7. **Pacing the pushed audio.** The sink hands the robot everything as it arrives, so a long reply sits in the robot's queue and the heard position is a wall-clock estimate. Holding the audio in the bridge and handing the robot a short lead would make that position close to exact and a flush near instant, at the price of an audible gap when a chunk is late. Deferred with question 6, which it serves.
+8. **Several pushed streams at once.** The robot has one input for pushed audio, so two streams cannot play together today: the newest wins. Mixing them would be the bridge's work (summing paced streams) or upstream's (more inputs on its mixer). Deferred until a caller needs it; a sound file already plays over the pushed audio.
