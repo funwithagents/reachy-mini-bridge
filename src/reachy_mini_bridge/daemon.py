@@ -11,10 +11,16 @@ lines into the bridge's, and stop exactly what was started. Shared by
 The process-spawning and readiness-probing steps are module-private callables
 (``_spawn``, ``_ready``, ``_sleep``, ``_port_open``, ``_placo_available``) resolved at
 call time, so the deterministic tests script them without a daemon.
+
+A start is protected on every path (specs/daemon/daemon.md "A start that cannot finish"):
+a daemon that reports its start failed ends the wait at once, a ``cancel`` event set
+from another thread ends it within a poll, and every daemon spawned and not yet stopped
+is stopped when the interpreter exits.
 """
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import json
 import logging
@@ -32,7 +38,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, Protocol
+from typing import IO, Any, NamedTuple, Protocol
 
 from .config import (
     DAEMON_BACKENDS,
@@ -200,6 +206,7 @@ _TERMINATE_GRACE_S = 10.0
 # daemon logs `name - LEVEL - message` — and at DEBUG otherwise, so a working daemon is
 # quiet while a problem inside it reaches whoever is running the bridge. The last lines ride
 # along on the DaemonError of a launch that never becomes ready.
+logger = logging.getLogger(__name__)
 _child_logger = logging.getLogger(f"{__name__}.child")
 _CHILD_LEVELS = {
     "CRITICAL": logging.CRITICAL,
@@ -525,6 +532,36 @@ def status_url(host: str, port: int) -> str:
     return f"http://{host}:{port}/api/daemon/status"
 
 
+class _StartFailed(NamedTuple):
+    """A daemon whose status says its start failed: ``state`` ``"error"`` and no backend.
+    ``error`` is the daemon's own reason (``None`` when it gives none)."""
+
+    error: str | None
+
+
+def _read_startup(host: str, port: int) -> bool | _StartFailed:
+    """Where the daemon at ``host:port`` is in its start, from one status read: ``True``
+    ready (a ``backend_status`` is set), ``_StartFailed`` when it reports its start failed
+    (``state`` ``"error"`` with no backend — upstream's daemon stays up then, so the
+    failure is final), ``False`` otherwise (not serving, booting, a body that is not a
+    JSON object)."""
+    try:
+        with urllib.request.urlopen(
+            status_url(host, port), timeout=_PROBE_TIMEOUT_S
+        ) as response:
+            status = json.load(response)
+    except Exception:  # noqa: BLE001  (not serving, or not ready, yet)
+        return False
+    if not isinstance(status, dict):
+        return False
+    if status.get("backend_status") is not None:
+        return True
+    if status.get("state") == "error":
+        error = status.get("error")
+        return _StartFailed(str(error) if error else None)
+    return False
+
+
 def is_daemon_ready(host: str, port: int) -> bool:
     """True once the daemon's *backend* is up: ``GET /api/daemon/status`` answers with a
     ``backend_status`` that is set.
@@ -537,14 +574,7 @@ def is_daemon_ready(host: str, port: int) -> bool:
     its camera and audio pipelines (specs/daemon/daemon.md "Readiness means the backend is
     up"). Any failure ⇒ False.
     """
-    try:
-        with urllib.request.urlopen(
-            status_url(host, port), timeout=_PROBE_TIMEOUT_S
-        ) as response:
-            status = json.load(response)
-        return isinstance(status, dict) and status.get("backend_status") is not None
-    except Exception:  # noqa: BLE001  (not serving, or not ready, yet)
-        return False
+    return _read_startup(host, port) is True
 
 
 def _port_open(host: str, port: int, timeout: float = 1.0) -> bool:
@@ -600,12 +630,68 @@ def _spawn(cmd: list[str], env: dict[str, str]) -> _Process:
     )
 
 
-def _ready(host: str, port: int) -> bool:
-    return is_daemon_ready(host, port)
+def _ready(host: str, port: int) -> bool | _StartFailed:
+    return _read_startup(host, port)
 
 
-def _sleep(seconds: float) -> None:
-    time.sleep(seconds)
+def _sleep(seconds: float, cancel: threading.Event | None) -> None:
+    """The pause between two readiness polls, cut short by ``cancel``."""
+    if cancel is None:
+        time.sleep(seconds)
+    else:
+        cancel.wait(seconds)
+
+
+# --- the last-resort stop (specs/daemon/daemon.md "A start that cannot finish") ----------
+
+# Every daemon spawned and not yet stopped. A teardown that never ran — a second Ctrl+C
+# that cut the unwind short, a thread left behind — leaves its daemon here, and the exit
+# hook below stops it before the interpreter is gone.
+_live: set[_Process] = set()
+_live_lock = threading.Lock()
+
+
+def _track(proc: _Process) -> None:
+    with _live_lock:
+        _live.add(proc)
+
+
+def _untrack(proc: _Process) -> None:
+    with _live_lock:
+        _live.discard(proc)
+
+
+def _stop_left_behind() -> None:
+    """Stop every daemon still running at interpreter exit: every request to exit sent
+    first, so an interrupt during the waits that follow still leaves each daemon on its
+    way down, then each waited for the grace and killed after it. Registered with
+    ``atexit``."""
+    with _live_lock:
+        procs = list(_live)
+        _live.clear()
+    running = [proc for proc in procs if proc.poll() is None]
+    if not running:
+        return
+    logger.warning(
+        "stopping %d daemon(s) the bridge started and never stopped (pid %s)",
+        len(running),
+        ", ".join(str(proc.pid) for proc in running),
+    )
+    for proc in running:
+        try:
+            _ask_to_exit(proc)
+        except OSError:
+            pass  # gone meanwhile
+    deadline = time.monotonic() + _TERMINATE_GRACE_S
+    for proc in running:
+        try:
+            proc.wait(timeout=max(deadline - time.monotonic(), 0.0))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+atexit.register(_stop_left_behind)
 
 
 # --- the lifecycle ------------------------------------------------------------------
@@ -618,6 +704,7 @@ def start_daemon(
     port: int = 8000,
     backend: str = "sim",
     env: Mapping[str, str] | None = None,
+    cancel: threading.Event | None = None,
 ) -> DaemonHandle:
     """A ready daemon at ``host:port`` per ``config.spawn`` (``auto`` | ``always``), as a
     handle whose ``stop()`` ends what this call started.
@@ -629,8 +716,10 @@ def start_daemon(
 
     ``auto``: borrow a daemon already ready (or still booting) at the address, else
     spawn one and own it. ``always``: spawn and own; the port already open is an error.
-    A spawned daemon that fails to become ready is stopped before the ``DaemonError``
-    propagates. Synchronous (subprocess and socket work) — the bridge runs it, and the
+    A spawned daemon that fails to become ready — it exits, it reports its start failed,
+    the timeout passes, ``cancel`` is set from another thread — is stopped before the
+    ``DaemonError`` propagates; a ``cancel`` set ends the wait within one poll.
+    Synchronous (subprocess and socket work) — the bridge runs it, and the
     handle's ``stop()``, off the event loop; ``managed_daemon`` is the context-manager
     form over the pair.
     """
@@ -644,15 +733,25 @@ def start_daemon(
             raise DaemonError(
                 f"port {port} on {host} is already in use, and daemon.spawn is 'always'"
             )
-        _wait_until_ready(host, port, config, backend, proc=None, cmd=None)
+        _wait_until_ready(
+            host, port, config, backend, proc=None, cmd=None, cancel=cancel
+        )
         return DaemonHandle(host=host, port=port, owned=False, pid=None)
 
     cmd = launch_command(config, backend=backend, host=host, port=port)
     proc = _spawn(cmd, {**scrubbed_env(), **(env or {})})
+    _track(proc)
     output = _ChildOutput(proc.stdout)
     try:
         _wait_until_ready(
-            host, port, config, backend, proc=proc, cmd=cmd, output=output
+            host,
+            port,
+            config,
+            backend,
+            proc=proc,
+            cmd=cmd,
+            output=output,
+            cancel=cancel,
         )
     except BaseException:
         try:
@@ -693,17 +792,29 @@ def _wait_until_ready(
     proc: _Process | None,
     cmd: list[str] | None,
     output: _ChildOutput | None = None,
+    cancel: threading.Event | None = None,
 ) -> None:
     hint = _VIEWER_HINT if backend == "sim" and not config.headless else ""
     tail = output.tail if output is not None else str
     deadline = time.perf_counter() + config.startup_timeout
+    what = (
+        f"spawned {backend} daemon" if proc is not None else f"daemon at {host}:{port}"
+    )
     while True:
+        if cancel is not None and cancel.is_set():
+            raise DaemonError(f"{what}: start cancelled before it was ready")
         if proc is not None and (code := proc.poll()) is not None:
             raise DaemonError(
                 f"{backend} daemon exited during startup (exit {code}); command: "
                 f"{' '.join(cmd or [])}{hint}{tail()}"
             )
-        if _ready(host, port):
+        state = _ready(host, port)
+        if isinstance(state, _StartFailed):
+            reason = state.error or "no reason given"
+            raise DaemonError(
+                f"{what} reports its start failed: {reason}{_real_hint(backend)}"
+            )
+        if state:
             return
         if time.perf_counter() >= deadline:
             what = (
@@ -715,7 +826,14 @@ def _wait_until_ready(
             raise DaemonError(
                 f"{what} within {config.startup_timeout:g}s{first}{hint}{tail()}"
             )
-        _sleep(_POLL_INTERVAL_S)
+        _sleep(_POLL_INTERVAL_S, cancel)
+
+
+def _real_hint(backend: str) -> str:
+    """What to check when a hardware daemon reports a failed start: the robot itself."""
+    if backend != "real":
+        return ""
+    return " — is the robot plugged in over USB and powered on, and no other daemon using it?"
 
 
 def _stop(proc: _Process) -> None:
@@ -725,6 +843,9 @@ def _stop(proc: _Process) -> None:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
+    # Only once it is gone: a stop cut short (an interrupt in the wait) leaves the daemon
+    # to the exit hook.
+    _untrack(proc)
 
 
 def _ask_to_exit(proc: _Process) -> None:

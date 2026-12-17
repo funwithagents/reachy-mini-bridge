@@ -10,12 +10,13 @@ The checks for each symptom, in the order to make them, each pointing at the pag
 ## It does not connect — `start()` raises or hangs
 
 - **Which daemon is it talking to?** `daemon.spawn: "never"` needs a daemon already serving at `robot.host:port`; `"auto"` borrows one that is ready there and otherwise starts one — the MuJoCo sim, or a Lite's hardware daemon over USB; a managed daemon lives on `127.0.0.1` / `localhost` only ([../reference/configuration.md](../reference/configuration.md#daemon--whether-the-bridge-starts-one)).
-- **Ready, not merely listening.** A daemon answers HTTP before its backend runs; `GET /api/daemon/status` with a non-null `backend_status` is readiness. A managed daemon that never gets there is a `DaemonError` after `daemon.startup_timeout` ([running-daemons.md](running-daemons.md#gotchas)).
+- **Ready, not merely listening.** A daemon answers HTTP before its backend runs; `GET /api/daemon/status` with a non-null `backend_status` is readiness. A managed daemon that never gets there is a `DaemonError` after `daemon.startup_timeout` ([running-daemons.md](running-daemons.md#gotchas)). A daemon that reports its start failed fails at once, with the daemon's reason in the error: for a Lite, `No Reachy Mini serial port found` means the robot is not plugged in over USB, is powered off, or another daemon holds it.
 - **A daemon you started by hand** is reached in network mode with the local media backend; the bridge fills both in for a daemon it manages ([running-daemons.md](running-daemons.md#connecting-the-client)).
 - **Nothing at the address and nothing to spawn**: upstream's own connection error propagates from `start()` as the SDK raises it ([../reference/api.md](../reference/api.md#errors)).
 - **Two media daemons on one machine** share one UDP port and one camera socket whatever their HTTP ports: run one at a time ([../reference/backends-and-capabilities.md](../reference/backends-and-capabilities.md#one-local-media-daemon-at-a-time)).
 - **Linux**: a daemon on the machine needs the system GStreamer and the Rust webrtc plugin, which no distribution packages ([linux.md](linux.md)).
-- **`start()` outlives your timeout**: a cancelled bring-up waits for the step in flight — a spawn up to `daemon.startup_timeout` — before it propagates ([../reference/api.md](../reference/api.md#cancellation-and-concurrency)).
+- **`start()` outlives your timeout**: a cancelled bring-up waits for the step in flight before it propagates; a daemon spawn stops within about a second, plus the few seconds the daemon takes to shut down ([../reference/api.md](../reference/api.md#cancellation-and-concurrency)).
+- **A daemon still running after your program exited** means the program ended without running its exit hooks (killed, crashed, an unhandled `SIGTERM`): the bridge stops every daemon it spawned on any ordinary exit, a Ctrl+C included. The next `daemon.spawn: "auto"` borrows the leftover; `pkill -f 'reachy_mini_bridge.(real_daemon|sim_daemon|testing.sim_scene)'` stops it.
 
 ## No camera frame — `bridge.camera.latest()` stays `None`
 

@@ -267,8 +267,14 @@ class ControlPanelController:
                 f"the robot session did not come up within {timeout} s"
             ) from None
         except BaseException:
-            self._thread.join()
-            self._reset()
+            if not self._ready.done():
+                # Interrupted while the bring-up runs (a Ctrl+C in this thread): cancel
+                # it, so the bridge unwinds what it started — the daemon included —
+                # before this returns.
+                self.stop()
+            else:
+                self._thread.join()
+                self._reset()
             raise
 
     def stop(self) -> None:

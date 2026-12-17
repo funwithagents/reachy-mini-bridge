@@ -55,6 +55,7 @@ from reachy_mini_bridge.errors import (
     AudioInterruptedError,
     BridgeError,
     ConfigError,
+    DaemonError,
     GravityCompensationUnsupportedError,
     MotorsNotEnabledError,
     SoundInterruptedError,
@@ -390,7 +391,13 @@ class _Recorder:
         self.fake = FakeReachyMini()
 
     def start_daemon(
-        self, config: object, *, host: str, port: int, backend: str
+        self,
+        config: object,
+        *,
+        host: str,
+        port: int,
+        backend: str,
+        cancel: threading.Event | None = None,
     ) -> _Handle:
         self.events.append(f"daemon-enter {backend} {host}:{port}")
         return _Handle(self.events)
@@ -452,6 +459,48 @@ def test_a_real_config_spawns_the_real_daemon_before_the_robot(
         "body",
         "daemon-exit",
     ]
+
+
+def test_a_cancel_during_the_daemon_start_interrupts_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling `connect()` while the daemon starts sets the start's `cancel`: the
+    readiness wait ends at once (here a start that would otherwise take 30 s), the start
+    stops its own daemon, and the cancel propagates with nothing left to undo."""
+    rec = _Recorder()
+    _install(monkeypatch, rec)
+    entered = threading.Event()
+
+    def start_daemon(
+        config: object,
+        *,
+        host: str,
+        port: int,
+        backend: str,
+        cancel: threading.Event | None = None,
+    ) -> _Handle:
+        assert cancel is not None
+        entered.set()
+        if cancel.wait(30):
+            rec.events.append("start cancelled")
+            raise DaemonError("start cancelled before it was ready")
+        return _Handle(rec.events)  # pragma: no cover - the cancel comes first
+
+    monkeypatch.setattr(bridge_module._daemon, "start_daemon", start_daemon)
+    bridge = ReachyMiniBridge(_SPAWNING)
+
+    async def run() -> float:
+        task = asyncio.create_task(bridge.connect())
+        await asyncio.to_thread(entered.wait, 5)
+        t0 = time.perf_counter()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return time.perf_counter() - t0
+
+    assert asyncio.run(run()) < 2.0
+    assert rec.events == ["start cancelled"]  # no robot built, no handle to stop
+    assert bridge.connected is False
 
 
 def test_robot_build_failure_exits_the_daemon(monkeypatch: pytest.MonkeyPatch) -> None:

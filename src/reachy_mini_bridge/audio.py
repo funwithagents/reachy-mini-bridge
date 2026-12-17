@@ -839,7 +839,12 @@ def _post_json(url: str, body: object) -> dict[str, Any]:
         return json.load(response)
 
 
-async def cancel_safe_step[T](enter: Callable[[], T], undo: Callable[[T], object]) -> T:
+async def cancel_safe_step[T](
+    enter: Callable[[], T],
+    undo: Callable[[T], object],
+    *,
+    interrupt: Callable[[], object] | None = None,
+) -> T:
     """Run the blocking ``enter`` off the loop; on a cancel, finish it, undo it, re-raise.
 
     ``asyncio.to_thread`` cannot interrupt its thread. If the awaiting task is
@@ -850,12 +855,21 @@ async def cancel_safe_step[T](enter: Callable[[], T], undo: Callable[[T], object
     during that wait there is nothing to undo and the cancel still propagates. The
     wait-and-undo is a task of its own, awaited through any further cancel: a second
     cancel does not shorten it (specs/core/bridge.md "Lifecycle" — nothing is leaked).
+
+    ``interrupt``, when given, is called on the loop as the cancel arrives, to tell a step
+    that can stop early to do so (the daemon start's ``cancel`` event): the wait is then
+    as short as the step makes it, and the step's failure in answer is the expected one,
+    logged at ``DEBUG``.
     """
     step = asyncio.ensure_future(asyncio.to_thread(enter))
     try:
         return await asyncio.shield(step)
     except asyncio.CancelledError as cancel:
-        cleanup = asyncio.create_task(_finish_and_undo(step, undo))
+        if interrupt is not None:
+            interrupt()
+        cleanup = asyncio.create_task(
+            _finish_and_undo(step, undo, interrupted=interrupt is not None)
+        )
         while not cleanup.done():
             with suppress(asyncio.CancelledError):
                 await asyncio.shield(cleanup)
@@ -866,14 +880,16 @@ async def cancel_safe_step[T](enter: Callable[[], T], undo: Callable[[T], object
 
 
 async def _finish_and_undo[T](
-    step: asyncio.Future[T], undo: Callable[[T], object]
+    step: asyncio.Future[T], undo: Callable[[T], object], *, interrupted: bool = False
 ) -> BaseException | None:
     """Wait for the step and undo its result; a failed step's exception is returned
-    (there is nothing to undo), never raised."""
+    (there is nothing to undo), never raised — logged as a warning, or at ``DEBUG`` when
+    the step was told to stop (``interrupted``) and its failure is the answer."""
     try:
         result = await step
     except BaseException as exc:  # noqa: BLE001 - the step failed: nothing to undo, reported
-        _logger.warning("bring-up step failed while being cancelled: %r", exc)
+        level = logging.DEBUG if interrupted else logging.WARNING
+        _logger.log(level, "bring-up step failed while being cancelled: %r", exc)
         return exc
     await asyncio.to_thread(undo, result)
     return None
