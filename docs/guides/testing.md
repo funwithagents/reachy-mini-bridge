@@ -19,8 +19,8 @@ For the design behind this, see [specs/testing/testing_support.md](../../specs/t
 Importing the package pulls in `reachy_mini` (a base dependency) — that needs its native
 libs installed, **not** a running daemon. The `fake` path needs no daemon and no extra.
 
-The `sim` extra installs MuJoCo 3.3.x itself rather than through `reachy_mini[mujoco]`,
-which pins 3.3.0; nothing to add on your side, but don't install that upstream extra next to
+The `sim` extra installs MuJoCo 3.x (3.15 or later) itself rather than through
+`reachy_mini[mujoco]`, which pins 3.3.0; nothing to add on your side, but don't install that upstream extra next to
 it (see [running-daemons.md](running-daemons.md) "The MuJoCo version").
 
 ## Unit tests — the `fake` backend
