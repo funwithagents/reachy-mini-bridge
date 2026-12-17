@@ -1660,7 +1660,12 @@ def test_at_the_edge_of_reach_the_head_holds_still() -> None:
 
     leans = asyncio.run(run())
     assert all(lean <= 10.0 + 1e-6 for lean in leans)
-    assert max(leans) - min(leans) < 0.05  # still
+    # still: never cut again — a cut drops the offset by a tenth of its share, 2.5 mm.
+    # A late tick's recovery step can overshoot the edge and hold short of it; a later,
+    # shorter one then fits and creeps closer, so the lean may still rise by under a
+    # tick's recovery (REACH_RECOVER_PER_S, 0.4 mm at 60 Hz) but never falls
+    assert all(b >= a - 1e-6 for a, b in itertools.pairwise(leans))
+    assert max(leans) - min(leans) < 0.5
     assert min(leans) > 7.0  # near the edge, not far inside it
 
 

@@ -735,9 +735,11 @@ def test_stop_lets_the_child_shut_down_gracefully() -> None:
     and runs its handler. A real daemon spends that grace putting the robot to sleep."""
     child = textwrap.dedent(
         """
-        import signal, sys, time
+        import os, signal, sys, time
         def shut_down(*_):
-            print("graceful", flush=True)
+            # os.write, not print: the signal can land while print("ready") still holds
+            # stdout's buffer, and a print from the handler would re-enter it
+            os.write(1, b"graceful\\n")
             sys.exit(0)
         signal.signal(getattr(signal, "SIGBREAK", signal.SIGTERM), shut_down)
         print("ready", flush=True)
