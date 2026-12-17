@@ -379,8 +379,9 @@ def test_the_page_builds_over_a_session_and_its_ticks_read_the_state(
         _wait_until(lambda: controller.snapshot().faces == 1)
         _wait_until(lambda: controller.face_rate is not None)  # the meter's first look
         table, mic_level, log_text = refresh(controller, [])
-        assert "fake" in table and "presence" in table
-        assert "faces" not in table  # under the camera instead
+        assert "fake" in table and "**motors**" in table
+        assert "faces" not in table  # beside the camera instead
+        assert "presence" not in table  # the modes are the switches themselves
         assert mic_level == 0.0
         assert log_text == ""
         frame, faces_text = refresh_camera(controller, [])
@@ -894,8 +895,8 @@ def test_the_posture_boxes_switch_each_behaviour_and_the_state_shows_it() -> Non
 
 def test_the_base_following_box_switches_it_and_the_state_shows_the_body_yaw() -> None:
     """The panel's Base following checkbox goes through `set_base_following`, keeping
-    the rest of the settings; the state table shows the switch and where the base
-    points."""
+    the rest of the settings; the modes read the switch and the state table shows where
+    the base points."""
     pytest.importorskip("gradio")
     from examples.control_panel.app import state_table
 
@@ -908,9 +909,63 @@ def test_the_base_following_box_switches_it_and_the_state_shows_the_body_yaw() -
         state = controller.snapshot()
         assert state.base_following is False
         assert state.body_yaw_deg == 0.0
-        table = state_table(state)
-        assert "**following** | off" in table
-        assert "**body yaw** | +0°" in table
+        assert controller.modes().base_following is False
+        assert "**body yaw** | +0°" in state_table(state)
+
+
+def test_a_mode_switch_goes_back_to_what_the_bridge_holds(tmp_path: Path) -> None:
+    """What the switches show after a verb failed: the running session's modes, each
+    verb's effect read back from the bridge; with no session, the saved config's."""
+    pytest.importorskip("gradio")
+    from examples.control_panel.app import IDLE_MODES, shown_modes
+    from examples.control_panel.controller import Modes, modes_of
+
+    session = RobotSession()
+    model = _model(tmp_path, session)
+    defaults = ReachyMiniConfig.from_dict({"backend": "fake"})
+    # No session: the saved config's modes (no detector, so no detection, no tracking).
+    assert shown_modes(model, session) == [
+        False,  # detection
+        False,  # tracking
+        defaults.motion.tracking.focus,
+        True,  # base following
+        defaults.motion.tracking.mirroring.enabled,
+        defaults.motion.tracking.approach.enabled,
+        defaults.motion.tracking.personal_space.enabled,
+        True,  # presence
+        "breathing",
+        True,  # wobbling
+    ]
+
+    with ControlPanelController(_faces_config(_Scene())) as controller:
+        session.controller = controller
+        assert controller.modes() == modes_of(controller.bridge.config)
+        controller.set_presence(False)
+        controller.set_wobbling(False)
+        controller.set_idle("hold")
+        controller.set_head_tracking(True, focus=True)
+        controller.set_posture(mirroring=False, approach=True, personal_space=False)
+        controller.set_base_following(False)
+        controller.set_face_detection(True)
+        expected = Modes(
+            face_detection=True,
+            tracking=True,
+            focus=True,
+            base_following=False,
+            mirroring=False,
+            approach=True,
+            personal_space=False,
+            presence=False,
+            idle="hold",
+            wobbling=False,
+        )
+        assert controller.modes() == expected
+        # A verb the bridge refuses changes nothing: the switch goes back to "hold".
+        assert "nope" not in IDLE_MODES
+        with pytest.raises(ValueError):
+            controller.set_idle("nope")
+        shown = shown_modes(model, session)
+        assert shown[8] == "hold" and shown[:4] == [True, True, True, False]
 
 
 def test_draw_faces_tilts_the_square_with_the_faces_roll() -> None:

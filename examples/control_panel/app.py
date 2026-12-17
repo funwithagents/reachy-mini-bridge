@@ -36,9 +36,11 @@ import reachy_mini_bridge.setup
 from examples.control_panel.controller import (
     ControlPanelController,
     FaceView,
+    Modes,
     PanelState,
     PeopleView,
     draw_faces,
+    modes_of,
 )
 from examples.control_panel.session import SECTION, RobotSession
 from reachy_mini_bridge import BridgeError, ReachyMiniConfig
@@ -65,6 +67,15 @@ APP = App(
     bare=True,
 )
 
+# Each section in a frame of its own, so the page reads as a few blocks, not a list.
+PAGE_CSS = """
+.section {
+    border: 1px solid var(--border-color-primary);
+    border-radius: var(--radius-lg);
+    padding: var(--spacing-xl);
+}
+"""
+
 REFRESH_S = 0.5
 # The camera has its own, faster timer so the face markers follow a moving face.
 CAMERA_REFRESH_S = 0.2
@@ -84,9 +95,9 @@ def log_line(log: Log, message: str) -> None:
 
 
 def state_table(state: PanelState) -> str:
-    """The snapshot as a Markdown table in two halves side by side: the session on the
-    left, the modes on the right."""
-    session = [
+    """The snapshot as a two-column Markdown table, one field a row. Narrow, so it fits
+    beside the camera; the modes are the switches themselves."""
+    rows = [
         ("backend", state.backend),
         ("motors", state.motors),
         ("attention", state.attention or "—"),
@@ -96,23 +107,8 @@ def state_table(state: PanelState) -> str:
         ("busy", ", ".join(state.busy) or "—"),
         ("mic", f"{state.mic_sample_rate} Hz" if state.mic_sample_rate else "—"),
     ]
-    modes = [
-        ("presence", "on" if state.presence else "off"),
-        ("idle", state.idle),
-        ("wobbling", "on" if state.wobbling else "off"),
-        ("tracking", "on" if state.tracking else "off"),
-        ("following", "on" if state.base_following else "off"),
-        ("detection", "on" if state.face_detection else "off"),
-    ]
-    modes += [("", "")] * (len(session) - len(modes))
-
-    def cells(name: str, value: str) -> str:
-        return f"**{name}** | {value}" if name else " | "
-
-    lines = ["| | | | |", "|---|---|---|---|"]
-    lines += [
-        f"| {cells(*left)} | {cells(*right)} |" for left, right in zip(session, modes)
-    ]
+    lines = ["| | |", "|---|---|"]
+    lines += [f"| **{name}** | {value} |" for name, value in rows]
     return "\n".join(lines)
 
 
@@ -286,11 +282,36 @@ def _shown_config(model: AppModel, session: RobotSession) -> ReachyMiniConfig:
         return ReachyMiniConfig()
 
 
+def _mode_values(modes: Modes) -> list[Any]:
+    """The mode switches' values (the order of `_robot_tab`'s `mode_controls`)."""
+    return [
+        modes.face_detection,
+        modes.tracking,
+        modes.focus,
+        modes.base_following,
+        modes.mirroring,
+        modes.approach,
+        modes.personal_space,
+        modes.presence,
+        modes.idle,
+        modes.wobbling,
+    ]
+
+
+def shown_modes(model: AppModel, session: RobotSession) -> list[Any]:
+    """What the mode switches go back to when a verb fails: the modes the running
+    session holds, else the ones of the config the controls start from."""
+    controller = session.controller
+    if controller is not None and controller.running:
+        return _mode_values(controller.modes())
+    return _mode_values(modes_of(_shown_config(model, session)))
+
+
 def _control_values(
     config: ReachyMiniConfig, controller: ControlPanelController | None
 ) -> list[Any]:
     """The controls' values for a config (the order of `_robot_tab`'s `controls`): the
-    config as JSON, the emotions, the modes, the posture, the motor state read."""
+    config as JSON, the emotions, the modes, the motor state read."""
     emotions = controller.emotions if controller is not None else []
     motors: str | None = None
     if controller is not None:
@@ -298,22 +319,17 @@ def _control_values(
             motors = controller.get_motors_state()
         except BridgeError:
             motors = None
-    tracking = config.motion.tracking
     return [
         dataclasses.asdict(config),
         gr.update(choices=emotions, value=emotions[0] if emotions else None),
-        tracking.enabled,
-        tracking.focus,
-        config.motion.wobbling,
-        config.motion.presence,
-        config.face_detection.enabled,
-        config.motion.idle,
-        tracking.mirroring.enabled,
-        tracking.approach.enabled,
-        tracking.personal_space.enabled,
-        config.motion.base_following.enabled,
+        *_mode_values(modes_of(config)),
         motors,
     ]
+
+
+def _section() -> gr.Column:
+    """One framed section of the Robot tab (`PAGE_CSS` draws the frame)."""
+    return gr.Column(variant="panel", elem_classes="section")
 
 
 def _robot_tab(model: AppModel, session: RobotSession) -> gr.Markdown:
@@ -321,20 +337,18 @@ def _robot_tab(model: AppModel, session: RobotSession) -> gr.Markdown:
     log_lines: Log = []
     config = _shown_config(model, session)
     (
-        _,
-        _,
+        detection_on,
         tracking_on,
         focus_on,
-        wobbling_on,
-        presence_on,
-        detection_on,
-        idle_mode,
+        following_on,
         mirroring_on,
         approach_on,
         personal_on,
-        following_on,
-        motors_now,
-    ) = _control_values(config, session.controller)
+        presence_on,
+        idle_mode,
+        wobbling_on,
+    ) = _mode_values(modes_of(config))
+    motors_now = _control_values(config, session.controller)[-1]
     emotions = session.controller.emotions if session.controller is not None else []
 
     def guarded(verb: str, name: str) -> Callable[..., None]:
@@ -374,110 +388,129 @@ def _robot_tab(model: AppModel, session: RobotSession) -> gr.Markdown:
     with gr.Accordion("Config (read-only)", open=False):
         config_json = gr.JSON(value=dataclasses.asdict(config))
 
-    # The controls first: one column per verb group, then the modes, then the
-    # motors on one line.
-    with gr.Row():
-        with gr.Column():
-            gr.Markdown("## Expression")
-            emotion = gr.Dropdown(
-                emotions, value=emotions[0] if emotions else None, label="Emotion"
+    # The sections in the order of use, each in a frame of its own: first what the robot
+    # sees and hears and its state, to watch; then the motors, which nothing moves
+    # without; then the modes, tracking apart from the idle motion; then what to make
+    # it do; the logs last, folded.
+    with _section():
+        gr.Markdown("## What the robot sees and hears")
+        with gr.Row():
+            with gr.Column(scale=3):
+                camera = gr.Image(show_label=False, interactive=False, height=240)
+                mic_level = gr.Slider(
+                    0, 1, value=0, step=0.001, label="Mic level", interactive=False
+                )
+            with gr.Column(scale=5):
+                faces_md = gr.Markdown("### Faces")
+                gr.Markdown("### People")
+                people_md = gr.Markdown()
+                head_md = gr.Markdown("### Head tracking")
+            with gr.Column(scale=3):
+                gr.Markdown("### State")
+                state_md = gr.Markdown()
+
+    with _section():
+        gr.Markdown("## Motors")
+        with gr.Row(equal_height=True):
+            motors_radio = gr.Radio(
+                list(MOTOR_STATES), value=motors_now, label="Torque", scale=4
             )
-            with gr.Row():
-                play_emotion = gr.Button("Play")
-                stop_emotion = gr.Button("Stop", variant="stop")
+            apply_motors = gr.Button("Apply", scale=1)
 
-        with gr.Column():
-            gr.Markdown("## Speech")
-            text = gr.Textbox(label="Text", value="Hello, I am Reachy Mini.")
-            with gr.Row():
-                say = gr.Button("Say")
-                stop_say = gr.Button("Stop", variant="stop")
+    with _section():
+        gr.Markdown("## Detection and tracking")
+        with gr.Row(equal_height=True):
+            detection = gr.Checkbox(
+                detection_on, label="Detection", info="The detector looks for faces."
+            )
+            tracking = gr.Checkbox(
+                tracking_on, label="Tracking", info="The head follows a person."
+            )
+            focus = gr.Checkbox(
+                focus_on,
+                label="Focus",
+                info="While tracking, the head is held on the face, no idle motion.",
+            )
+            following = gr.Checkbox(
+                following_on,
+                label="Base following",
+                info="The base turns toward the person, and stays after they leave.",
+            )
+        gr.Markdown("### Posture toward the person the head follows")
+        with gr.Row(equal_height=True):
+            mirroring = gr.Checkbox(
+                mirroring_on, label="Mirroring", info="Their head roll, mirrored."
+            )
+            approach = gr.Checkbox(
+                approach_on, label="Approach", info="A lean toward them."
+            )
+            personal = gr.Checkbox(
+                personal_on,
+                label="Personal space",
+                info="A step back from someone too close.",
+            )
 
-        with gr.Column():
-            gr.Markdown("## Sound")
-            sound_file = gr.Textbox(label="Sound file (path)")
-            with gr.Row():
-                play_sound = gr.Button("Play sound")
-                stop_sound = gr.Button("Stop sound", variant="stop")
+    with _section():
+        gr.Markdown("## Idle motion")
+        with gr.Row(equal_height=True):
+            presence = gr.Checkbox(
+                presence_on,
+                label="Presence",
+                info="The idle move fills every moment between two verbs.",
+            )
+            idle = gr.Dropdown(
+                list(IDLE_MODES),
+                value=idle_mode,
+                label="Idle",
+                info="The idle move presence plays.",
+            )
+            wobbling = gr.Checkbox(
+                wobbling_on,
+                label="Wobbling",
+                info="The head sways with every sound the robot plays.",
+            )
 
-    gr.Markdown("## Modes")
-    with gr.Row(equal_height=True):
-        tracking = gr.Checkbox(tracking_on, label="Tracking")
-        focus = gr.Checkbox(focus_on, label="Focus")
-        wobbling = gr.Checkbox(wobbling_on, label="Wobbling")
-        presence = gr.Checkbox(presence_on, label="Presence")
-        detection = gr.Checkbox(detection_on, label="Detection")
-        idle = gr.Dropdown(list(IDLE_MODES), value=idle_mode, label="Idle")
-    with gr.Row(equal_height=True):
-        mirroring = gr.Checkbox(mirroring_on, label="Mirroring")
-        approach = gr.Checkbox(approach_on, label="Approach")
-        personal = gr.Checkbox(personal_on, label="Personal space")
-        following = gr.Checkbox(following_on, label="Base following")
-    gr.Markdown(
-        "*Focus: while tracking, the head is held on the face, no idle motion. "
-        "Mirroring, approach, personal space: the posture the head takes toward "
-        "the person it follows — their head roll mirrored, a lean toward them, a "
-        "step back from someone too close. Base following: the base turns toward "
-        "the person, every move played around that body yaw, held after they "
-        "leave.*"
-    )
+    with _section():
+        gr.Markdown("## Speak and play")
+        with gr.Row(equal_height=True):
+            text = gr.Textbox(label="Text", value="Hello, I am Reachy Mini.", scale=4)
+            say = gr.Button("Say", scale=1)
+            stop_say = gr.Button("Stop", variant="stop", scale=1)
+        with gr.Row():
+            with gr.Column():
+                emotion = gr.Dropdown(
+                    emotions, value=emotions[0] if emotions else None, label="Emotion"
+                )
+                with gr.Row():
+                    play_emotion = gr.Button("Play")
+                    stop_emotion = gr.Button("Stop", variant="stop")
+            with gr.Column():
+                sound_file = gr.Textbox(label="Sound file (path)")
+                with gr.Row():
+                    play_sound = gr.Button("Play sound")
+                    stop_sound = gr.Button("Stop sound", variant="stop")
 
-    gr.Markdown("## Motors")
-    with gr.Row(equal_height=True):
-        motors_radio = gr.Radio(
-            list(MOTOR_STATES), value=motors_now, label="Torque", scale=4
-        )
-        apply_motors = gr.Button("Apply", scale=1)
+    # The verbs' outcomes in one tab, how the ids went in the other.
+    with gr.Accordion("Logs", open=False), gr.Tabs():
+        with gr.Tab("Log"):
+            log_box = gr.Textbox(show_label=False, lines=12, interactive=False)
+        with gr.Tab("Tracking events"):
+            events_box = gr.Textbox(show_label=False, lines=12, interactive=False)
 
-    controls = [
-        config_json,
-        emotion,
+    # The mode switches, in `_mode_values`' order.
+    mode_controls = [
+        detection,
         tracking,
         focus,
-        wobbling,
-        presence,
-        detection,
-        idle,
+        following,
         mirroring,
         approach,
         personal,
-        following,
-        motors_radio,
+        presence,
+        idle,
+        wobbling,
     ]
-    # Then what the robot sees and hears (left) beside what it detects: the faces
-    # in view, the people present, whom the head follows (right), each heading
-    # carrying its live summary.
-    with gr.Row():
-        with gr.Column():
-            gr.Markdown("## Camera")
-            camera = gr.Image(label="Camera", interactive=False, height=240)
-            mic_level = gr.Slider(
-                0, 1, value=0, step=0.001, label="Mic level", interactive=False
-            )
-
-        with gr.Column():
-            gr.Markdown("## Detection and tracking")
-            faces_md = gr.Markdown("### Faces")
-            gr.Markdown("### People")
-            people_md = gr.Markdown()
-            head_md = gr.Markdown("### Head tracking")
-
-    # Last, the state (left) and the logs (right): the verbs' outcomes in one
-    # tab, how the ids went in the other.
-    with gr.Row():
-        with gr.Column():
-            gr.Markdown("## State")
-            state_md = gr.Markdown()
-
-        with gr.Column():
-            gr.Markdown("## Logs")
-            with gr.Tabs():
-                with gr.Tab("Log"):
-                    log_box = gr.Textbox(show_label=False, lines=12, interactive=False)
-                with gr.Tab("Tracking events"):
-                    events_box = gr.Textbox(
-                        show_label=False, lines=12, interactive=False
-                    )
+    controls = [config_json, emotion, *mode_controls, motors_radio]
 
     def on_start() -> list[Any]:
         reasons = session.start(model)
@@ -541,8 +574,20 @@ def _robot_tab(model: AppModel, session: RobotSession) -> gr.Markdown:
         verb: str,
         name: str,
         inputs: Any = None,
+        *,
+        mode: bool = False,
     ) -> None:
-        event(guarded(verb, name), inputs=inputs, api_name=verb)
+        """A component's event on a controller call. A mode switch whose verb fails
+        goes back to what the bridge holds, so the switches never show a mode the
+        robot is not in."""
+        done = event(guarded(verb, name), inputs=inputs, api_name=verb)
+        if mode:
+            done.failure(
+                lambda: shown_modes(model, session),
+                outputs=mode_controls,
+                show_progress="hidden",
+                api_visibility="private",
+            )
 
     bind(apply_motors.click, "set_motors_state", "set_motors_state", motors_radio)
     bind(play_emotion.click, "play_emotion", "play_emotion", emotion)
@@ -552,14 +597,38 @@ def _robot_tab(model: AppModel, session: RobotSession) -> gr.Markdown:
     bind(play_sound.click, "play_sound", "play_sound", sound_file)
     bind(stop_sound.click, "stop_sound", "stop_sound")
     for box in (tracking, focus):
-        bind(box.input, "set_head_tracking", "set_head_tracking", [tracking, focus])
+        bind(
+            box.input,
+            "set_head_tracking",
+            "set_head_tracking",
+            [tracking, focus],
+            mode=True,
+        )
     for box in (mirroring, approach, personal):
-        bind(box.input, "set_posture", "set_posture", [mirroring, approach, personal])
-    bind(following.input, "set_base_following", "set_base_following", following)
-    bind(wobbling.input, "set_wobbling", "set_wobbling", wobbling)
-    bind(presence.input, "set_presence", "set_presence", presence)
-    bind(idle.input, "set_idle", "set_idle", idle)
-    bind(detection.input, "set_face_detection", "set_face_detection", detection)
+        bind(
+            box.input,
+            "set_posture",
+            "set_posture",
+            [mirroring, approach, personal],
+            mode=True,
+        )
+    bind(
+        following.input,
+        "set_base_following",
+        "set_base_following",
+        following,
+        mode=True,
+    )
+    bind(wobbling.input, "set_wobbling", "set_wobbling", wobbling, mode=True)
+    bind(presence.input, "set_presence", "set_presence", presence, mode=True)
+    bind(idle.input, "set_idle", "set_idle", idle, mode=True)
+    bind(
+        detection.input,
+        "set_face_detection",
+        "set_face_detection",
+        detection,
+        mode=True,
+    )
     return notice
 
 
@@ -670,6 +739,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         build_page(
             launch.model, launch.session, started_at_launch=launch.started_at_launch
-        ).launch(server_name=launch.options.host, server_port=launch.options.port)
+        ).launch(
+            server_name=launch.options.host,
+            server_port=launch.options.port,
+            css=PAGE_CSS,
+        )
     finally:
         launch.session.stop()
