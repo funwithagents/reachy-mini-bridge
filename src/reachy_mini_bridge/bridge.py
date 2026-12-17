@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 import urllib.error
 from contextlib import AsyncExitStack
 from dataclasses import replace
@@ -624,14 +625,20 @@ class ReachyMiniBridge:
         try:
             if cfg.manages_daemon:
                 opts = cfg.effective_robot_options()
+                # A cancel ends the daemon's readiness wait within a poll rather than
+                # after `startup_timeout` (specs/daemon/daemon.md "A start that cannot
+                # finish"): the spawned daemon is stopped, then the cancel propagates.
+                cancel_start = threading.Event()
                 handle = await cancel_safe_step(
                     lambda: _daemon.start_daemon(
                         cfg.daemon,
                         host=opts["host"],
                         port=opts["port"],
                         backend=cfg.backend,
+                        cancel=cancel_start,
                     ),
                     lambda h: h.stop(),
+                    interrupt=cancel_start.set,
                 )
                 stack.push_async_callback(asyncio.to_thread, handle.stop)
 

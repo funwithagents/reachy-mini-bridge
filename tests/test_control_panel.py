@@ -171,6 +171,35 @@ def test_start_timeout_cancels_the_bring_up(monkeypatch: pytest.MonkeyPatch) -> 
         _ = controller.bridge.robot
 
 
+def test_an_interrupt_during_start_cancels_the_bring_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Ctrl+C while `start()` waits on the bring-up (the `KeyboardInterrupt` lands in
+    the caller's thread) cancels the bring-up rather than joining it: the bridge unwinds
+    what it had started — a spawned daemon included — before the interrupt propagates."""
+    from examples.control_panel import controller as controller_module
+    from reachy_mini_bridge import bridge as bridge_module
+
+    async def slow_start(self: object) -> None:
+        await asyncio.sleep(10)
+
+    class _Interrupted(cf.Future[None]):
+        def result(self, timeout: float | None = None) -> None:
+            time.sleep(0.2)  # the bring-up is under way
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(bridge_module.MediaSession, "start", slow_start)
+    monkeypatch.setattr(controller_module.cf, "Future", _Interrupted)
+    controller = ControlPanelController("fake")
+    t0 = time.perf_counter()
+    with pytest.raises(KeyboardInterrupt):
+        controller.start()
+    assert time.perf_counter() - t0 < 2.0
+    assert not controller.running
+    with pytest.raises(BridgeError):
+        _ = controller.bridge.robot
+
+
 # --- instant verbs --------------------------------------------------------------------
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.server
 import io
+import itertools
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Self
@@ -35,6 +37,8 @@ from reachy_mini_bridge.config import (
 from reachy_mini_bridge.errors import DaemonError
 
 _AUTO = DaemonConfig(spawn="auto")
+# The real pause between polls, before a harness scripts it.
+_REAL_SLEEP = daemon._sleep
 _REAL_LAUNCHER = [sys.executable, "-m", "reachy_mini_bridge.real_daemon"]
 # Every recipe ends with the address the daemon binds to (specs/daemon/daemon.md).
 _ADDRESS = ["--fastapi-host", "127.0.0.1", "--fastapi-port", "8000"]
@@ -86,13 +90,15 @@ class _Harness:
         self.spawned: list[tuple[list[str], dict[str, str]]] = []
         self.sleeps: list[float] = []
         self.proc = _FakeProc()
-        self.ready: Iterator[bool] = iter([])
+        self.ready: Iterator[bool | daemon._StartFailed] = iter([])
         self.port_open = False
         monkeypatch.setattr(daemon, "_spawn", self._spawn)
         monkeypatch.setattr(
             daemon, "_ready", lambda host, port: next(self.ready, False)
         )
-        monkeypatch.setattr(daemon, "_sleep", self.sleeps.append)
+        monkeypatch.setattr(
+            daemon, "_sleep", lambda seconds, cancel: self.sleeps.append(seconds)
+        )
         monkeypatch.setattr(daemon, "_port_open", lambda host, port: self.port_open)
         monkeypatch.setattr(
             daemon.shutil, "which", lambda name: f"/bin/{name}"
@@ -105,8 +111,11 @@ class _Harness:
 
 
 @pytest.fixture
-def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
-    return _Harness(monkeypatch)
+def harness(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Harness]:
+    yield _Harness(monkeypatch)
+    # A test's scripted processes never outlive it in the exit hook's registry.
+    with daemon._live_lock:
+        daemon._live.clear()
 
 
 # --- pure pieces -------------------------------------------------------------------
@@ -604,10 +613,25 @@ class _StatusServer:
         self._server.server_close()
 
 
-def _status(backend_status: object) -> bytes:
+def _status(
+    backend_status: object, state: str = "running", error: str | None = None
+) -> bytes:
     return json.dumps(
-        {"type": "daemon_status", "state": "running", "backend_status": backend_status}
+        {
+            "type": "daemon_status",
+            "state": state,
+            "error": error,
+            "backend_status": backend_status,
+        }
     ).encode()
+
+
+# What upstream's hardware daemon answers when no robot is plugged in: it stays up, its
+# start failed for good.
+_NO_SERIAL_PORT = (
+    "No Reachy Mini serial port found. Check USB connection and permissions. Or "
+    "directly specify the serial port using --serialport."
+)
 
 
 def test_is_daemon_ready_reads_the_status_endpoint_without_touching_media() -> None:
@@ -629,6 +653,21 @@ def test_is_daemon_ready_reads_anything_else_as_not_ready(
 ) -> None:
     with _StatusServer(body, code) as server:
         assert daemon.is_daemon_ready("127.0.0.1", server.port) is False
+
+
+def test_the_probe_reads_a_daemon_whose_start_failed() -> None:
+    """A daemon that stays up after its start failed — `state` `error`, no backend — reads
+    as a failed start with its own reason; an error state with a backend (a wake-up that
+    failed on a running backend) is still ready."""
+    with _StatusServer(_status(None, "error", _NO_SERIAL_PORT)) as server:
+        assert daemon._read_startup("127.0.0.1", server.port) == daemon._StartFailed(
+            _NO_SERIAL_PORT
+        )
+        assert daemon.is_daemon_ready("127.0.0.1", server.port) is False
+    with _StatusServer(_status({"error": "wake up"}, "error", "wake up")) as server:
+        assert daemon._read_startup("127.0.0.1", server.port) is True
+    with _StatusServer(_status(None, "starting")) as server:
+        assert daemon._read_startup("127.0.0.1", server.port) is False
 
 
 def test_is_daemon_ready_is_false_on_a_closed_port() -> None:
@@ -969,3 +1008,145 @@ def test_start_daemon_returns_an_owned_handle_whose_stop_ends_the_child(
     assert harness.proc.calls == [_EXIT_REQUEST, "wait"]
     handle.stop()  # a second stop is a no-op
     assert harness.proc.calls == [_EXIT_REQUEST, "wait"]
+
+
+# --- a start that cannot finish (specs/daemon/daemon.md "A start that cannot finish") --
+
+
+def test_a_spawned_daemon_that_reports_a_failed_start_ends_the_wait_at_once(
+    harness: _Harness,
+) -> None:
+    """A hardware daemon with no robot stays up and reports its start failed: the start
+    raises at once with the daemon's reason and what to check, rather than polling for
+    `startup_timeout`, and stops the daemon it spawned."""
+    harness.ready = iter([False, daemon._StartFailed(_NO_SERIAL_PORT)])
+    with (
+        pytest.raises(DaemonError) as excinfo,
+        daemon.managed_daemon(_AUTO, backend="real"),
+    ):
+        pass  # pragma: no cover - never reached
+    message = str(excinfo.value)
+    assert message.startswith("spawned real daemon reports its start failed: No Reachy")
+    assert "plugged in over USB" in message
+    assert harness.sleeps == [daemon._POLL_INTERVAL_S]  # one poll, not the timeout
+    assert harness.proc.calls == [_EXIT_REQUEST, "wait"]
+
+
+def test_a_borrowed_daemon_whose_start_failed_is_an_error_and_left_running(
+    harness: _Harness,
+) -> None:
+    harness.port_open = True
+    harness.ready = iter([daemon._StartFailed(None)])
+    with (
+        pytest.raises(
+            DaemonError, match=r"daemon at 127.0.0.1:8000 reports its start "
+        ),
+        daemon.managed_daemon(_AUTO),
+    ):
+        pass  # pragma: no cover - never reached
+    assert harness.spawned == []
+    assert harness.sleeps == []
+
+
+def test_a_cancel_set_from_another_thread_ends_the_start_within_a_poll(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bridge's cancel of `connect()` sets `cancel`: the readiness wait — here a daemon
+    that would never be ready within its 60 s — ends within the pause it is in, the
+    spawned daemon is stopped, and the start raises."""
+    monkeypatch.setattr(daemon, "_sleep", _REAL_SLEEP)
+    harness.ready = itertools.repeat(False)
+    cancel = threading.Event()
+    threading.Timer(0.2, cancel.set).start()
+    t0 = time.perf_counter()
+    with pytest.raises(DaemonError, match="start cancelled"):
+        daemon.start_daemon(
+            DaemonConfig(spawn="auto", startup_timeout=60.0), cancel=cancel
+        )
+    assert time.perf_counter() - t0 < daemon._POLL_INTERVAL_S
+    assert harness.proc.calls == [_EXIT_REQUEST, "wait"]
+
+
+class _InterruptedWait(_FakeProc):
+    """A daemon whose stop is cut short: the first wait is interrupted (a second Ctrl+C)."""
+
+    def wait(self, timeout: float | None = None) -> int:
+        if "wait" not in self.calls:
+            self.calls.append("wait")
+            raise KeyboardInterrupt
+        return super().wait(timeout)
+
+
+def test_the_exit_hook_stops_a_daemon_whose_stop_was_cut_short(
+    harness: _Harness,
+) -> None:
+    harness.proc = _InterruptedWait()
+    harness.ready = iter([True])
+    handle = daemon.start_daemon(_AUTO)
+    with pytest.raises(KeyboardInterrupt):
+        handle.stop()
+    daemon._stop_left_behind()  # what the interpreter runs at exit
+    assert harness.proc.calls == [_EXIT_REQUEST, "wait", _EXIT_REQUEST, "wait"]
+
+
+def test_the_exit_hook_leaves_stopped_and_borrowed_daemons_alone(
+    harness: _Harness,
+) -> None:
+    harness.ready = iter([True, True])
+    daemon.start_daemon(_AUTO).stop()
+    harness.port_open = True
+    daemon.start_daemon(_AUTO)  # borrowed: never the bridge's to stop
+    daemon._stop_left_behind()
+    assert harness.proc.calls == [_EXIT_REQUEST, "wait"]  # the one stop, nothing more
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the graceful request is SIGTERM on POSIX"
+)
+def test_a_daemon_left_behind_is_stopped_when_the_interpreter_exits(
+    tmp_path: Path,
+) -> None:
+    """The case itself: a process whose daemon start is still waiting in a thread when
+    the program exits (nobody stops it) — the daemon is asked to exit and shuts down
+    gracefully as the interpreter goes, instead of outliving it."""
+    child = textwrap.dedent(
+        f"""
+        import pathlib, signal, sys, time
+        out = pathlib.Path({str(tmp_path)!r})
+        def shut_down(*_):
+            (out / "graceful").write_text("yes")
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, shut_down)
+        (out / "pid").write_text(str(__import__("os").getpid()))
+        while True:
+            time.sleep(0.05)
+        """
+    )
+    parent = textwrap.dedent(
+        f"""
+        import pathlib, sys, threading, time
+        from reachy_mini_bridge import daemon
+        from reachy_mini_bridge.config import DaemonConfig
+        daemon._port_open = lambda host, port: False
+        daemon._ready = lambda host, port: False  # never ready
+        daemon.launch_command = lambda *a, **k: [sys.executable, "-c", {child!r}]
+        config = DaemonConfig(spawn="auto", startup_timeout=600.0)
+        threading.Thread(
+            target=daemon.start_daemon, args=(config,), daemon=True
+        ).start()
+        pid = pathlib.Path({str(tmp_path)!r}) / "pid"
+        while not pid.exists():
+            time.sleep(0.05)
+        sys.exit(0)  # the program ends with the start still waiting
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", parent],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "graceful").read_text() == "yes"
+    assert "never stopped" in result.stderr
