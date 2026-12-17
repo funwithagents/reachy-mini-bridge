@@ -51,7 +51,10 @@ From a real Terminal (your GUI session) this opens the window. From a **backgrou
 
 ### The MuJoCo version
 
-Upstream's `mujoco` extra is one requirement, `mujoco==3.3.0` (February 2025). The bridge's `sim` extra does not go through it: it requires `mujoco>=3.3.1,<3.4` itself, so anything that installs `reachy-mini-bridge[sim]` gets the newest 3.3.x patch release with nothing to add on its side, and upstream's pin never enters the resolution. 3.3.1 is the floor because it gave the passive viewer image and text overlays (`set_images` / `set_texts`), which the launcher needs to draw the camera stream over the scene; `<3.4` keeps to patch releases of the version upstream tests on (the daemon also runs unchanged on 3.14.0 — measured for a report asking upstream for a range, drafted and to be filed).
+Upstream's `mujoco` extra is one requirement, `mujoco==3.3.0` (February 2025). The bridge's `sim` extra does not go through it: it requires `mujoco>=3.15,<4` itself, so anything that installs `reachy-mini-bridge[sim]` gets the newest 3.x release with nothing to add on its side, and upstream's pin never enters the resolution.
+
+- **Why 3.15 or later.** Before 3.15, the viewer's calls from Python (`set_images`, `set_texts`, `sync` …) wait for the window's render thread while holding Python's GIL. A key press in the window can then freeze it for good, typically when it gets or loses the focus (Cmd+Tab). From 3.15 the wait releases the GIL.
+- **Why below 4.** On MuJoCo 4 the viewer daemon stops within a minute ("attempting to copy mjData while stack is in use" in `MUJOCO_LOG.TXT`, or a segfault). Upstream's MuJoCo backend renders the camera from the simulation state while its physics loop steps it, and MuJoCo 4 refuses what 3.x let race unnoticed. The headless daemon runs on 4, but the cap holds until upstream renders from a copy.
 
 Do not install `reachy-mini[mujoco]` (or `[all]`) next to the bridge: that brings the pin back and the resolver fails on the conflict.
 
