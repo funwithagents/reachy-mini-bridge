@@ -285,13 +285,15 @@ class MediaSession:
 
     @property
     def mic_sample_rate(self) -> int:
-        """Sample rate (Hz) of the mic stream — read from the daemon (16 kHz)."""
-        return self._robot.media.get_input_audio_samplerate()
+        """Sample rate (Hz) of the mic stream — read from the daemon (16 kHz).
+        :class:`BridgeError` when the robot client holds no audio."""
+        return _mic_format(self._robot.media.get_input_audio_samplerate(), "rate")
 
     @property
     def mic_channels(self) -> int:
-        """Channel count of the raw capture — read from the daemon (stereo backend: 2)."""
-        return self._robot.media.get_input_channels()
+        """Channel count of the raw capture — read from the daemon (stereo backend: 2).
+        :class:`BridgeError` when the robot client holds no audio."""
+        return _mic_format(self._robot.media.get_input_channels(), "channel count")
 
     @property
     def mic(self) -> MicFeed:
@@ -685,6 +687,17 @@ class SoundToken:
             self.replaced.set_result(None)
         except concurrent.futures.InvalidStateError:
             pass  # already replaced, or its waiter has gone (cancelled the future)
+
+
+def _mic_format(value: int, what: str) -> int:
+    """Upstream's answer for one part of the mic format, or ``BridgeError`` where it
+    answers ``-1``: a client that holds no audio (specs/audio/audio.md "Mic in")."""
+    if value < 1:
+        raise BridgeError(
+            f"the microphone's {what} is unknown: the robot client holds no audio "
+            f"(upstream reports {value}); `bridge.capabilities` lacks `audio`"
+        )
+    return value
 
 
 def _resolve_sound_file(name: str) -> Path:

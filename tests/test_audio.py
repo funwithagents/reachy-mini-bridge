@@ -574,6 +574,21 @@ async def _take(stream: AsyncIterator[bytes], n: int) -> list[bytes]:
     return out
 
 
+def test_the_mic_format_raises_where_the_client_holds_no_audio() -> None:
+    """Upstream answers -1 for a client with no audio system; the session raises in its
+    place, so a caller never configures a recognizer with a sentinel."""
+    robot = FakeReachyMini()
+    robot.media.get_input_audio_samplerate = lambda: -1  # type: ignore[method-assign]
+    robot.media.get_input_channels = lambda: -1  # type: ignore[method-assign]
+    session = MediaSession(robot)
+    with pytest.raises(
+        BridgeError, match="rate is unknown: the robot client holds no audio"
+    ):
+        _ = session.mic_sample_rate
+    with pytest.raises(BridgeError, match="channel count is unknown"):
+        _ = session.mic_channels
+
+
 def test_audio_input_yields_mono_int16_and_break_stops() -> None:
     robot = FakeReachyMini()  # capture is float32 (160, 2)
     # The stream's format is the daemon's: the session reads its getters.

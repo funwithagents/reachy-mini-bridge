@@ -147,7 +147,6 @@ def test_from_dict_from_json_from_json_file(tmp_path: Path) -> None:
     [
         pytest.param(lambda b: b.robot, id="robot"),
         pytest.param(lambda b: b.raw, id="raw"),
-        pytest.param(lambda b: b.mic_sample_rate, id="mic_sample_rate"),
         # Raised at call time, not at the first `async for`.
         pytest.param(lambda b: b.audio_input(), id="audio_input"),
         pytest.param(lambda b: b.say("hi", _ToneSynth()), id="say"),
@@ -4752,7 +4751,6 @@ def test_connect_gets_everything_ready_and_runs_nothing() -> None:
                 lambda: bridge.play_emotion("happy"),
                 lambda: bridge.set_presence(False),
                 lambda: bridge.get_motors_state(),
-                lambda: bridge.list_emotions(),
             ):
                 with pytest.raises(BridgeError, match="while the bridge runs"):
                     await verb()
@@ -4767,6 +4765,124 @@ def test_connect_gets_everything_ready_and_runs_nothing() -> None:
     assert bridge.daemon is None
     with pytest.raises(BridgeError, match="while the bridge is connected"):
         _ = bridge.robot
+
+
+def test_a_connected_bridge_reads_the_emotion_names_and_the_mic_format() -> None:
+    """What the connection has already read — the library ``connect()`` loaded, the
+    format of the pipeline it opened — reads before ``start()`` and after ``stop()``,
+    sending the robot nothing; the verbs that act stay refused."""
+
+    async def run() -> tuple[list[object], list[str]]:
+        bridge = ReachyMiniBridge("fake")
+        await bridge.connect()
+        try:
+            before = _command_names(bridge)
+            reads: list[object] = [
+                await bridge.list_emotions(),
+                bridge.mic_sample_rate,
+                bridge.mic_channels,
+            ]
+            sent = _command_names(bridge)[len(before) :]
+            with pytest.raises(BridgeError, match="while the bridge runs"):
+                await bridge.play_emotion("happy")
+            with pytest.raises(BridgeError, match="while the bridge runs"):
+                bridge.audio_input()
+            await bridge.start()
+            await bridge.stop()
+            reads += [await bridge.list_emotions(), bridge.mic_sample_rate]
+        finally:
+            await bridge.disconnect()
+        return reads, sent
+
+    reads, sent = asyncio.run(run())
+    emotions = ["happy", "sad", "curious"]
+    assert reads == [emotions, 16000, 2, emotions, 16000]
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(lambda b: b.list_emotions(), id="list_emotions"),
+        pytest.param(lambda b: b.mic_sample_rate, id="mic_sample_rate"),
+        pytest.param(lambda b: b.mic_channels, id="mic_channels"),
+    ],
+)
+def test_the_connection_reads_raise_before_connect_and_after_disconnect(
+    read: Callable[[ReachyMiniBridge], object],
+) -> None:
+    bridge = ReachyMiniBridge("fake")
+
+    async def attempt() -> None:
+        with pytest.raises(BridgeError, match="while the bridge is connected"):
+            result = read(bridge)
+            if inspect.isawaitable(result):
+                await result
+
+    async def run() -> None:
+        await attempt()
+        await bridge.connect()
+        await bridge.disconnect()
+        await attempt()
+        async with bridge:
+            pass
+        await attempt()
+
+    asyncio.run(run())
+
+
+def test_a_library_that_failed_at_connect_loads_on_a_connected_list_emotions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loads = 0
+
+    def flaky_load(self: ReachyMiniBridge) -> Any:
+        nonlocal loads
+        loads += 1
+        if loads == 1:
+            raise OSError("offline")
+        return bridge_module._FakeRecordedMoves()
+
+    monkeypatch.setattr(ReachyMiniBridge, "_load_recorded_moves", flaky_load)
+
+    async def run() -> tuple[frozenset[str], list[str]]:
+        bridge = ReachyMiniBridge("fake")
+        await bridge.connect()
+        try:
+            return bridge.capabilities, await bridge.list_emotions()
+        finally:
+            await bridge.disconnect()
+
+    capabilities, names = asyncio.run(run())
+    assert "emotions" not in capabilities
+    assert names == ["happy", "sad", "curious"] and loads == 2
+
+
+def test_a_client_holding_no_audio_connects_and_its_mic_format_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upstream answers -1 for the format of a client with no audio system: the bridge
+    raises instead, the connection otherwise as usual."""
+    robot = FakeReachyMini()
+    robot.media.audio = None  # type: ignore[assignment]  # a client holding no audio
+    robot.media.get_input_audio_samplerate = lambda: -1  # type: ignore[method-assign]
+    robot.media.get_input_channels = lambda: -1  # type: ignore[method-assign]
+    monkeypatch.setattr(bridge_module, "build_robot", lambda backend, **kw: robot)
+
+    async def run() -> frozenset[str]:
+        bridge = ReachyMiniBridge("fake")
+        await bridge.connect()
+        try:
+            for read in (lambda: bridge.mic_sample_rate, lambda: bridge.mic_channels):
+                with pytest.raises(
+                    BridgeError, match="the robot client holds no audio"
+                ):
+                    read()
+            return bridge.capabilities
+        finally:
+            await bridge.disconnect()
+
+    assert "audio" not in asyncio.run(run())
 
 
 def test_sessions_over_one_connection_keep_it_and_reset_the_modes() -> None:
