@@ -60,7 +60,10 @@ __all__ = [
     "Person",
     "PersonDeparture",
     "PixelFace",
+    "build_detector",
     "check_face_detector_factory",
+    "close_detector",
+    "detector_factory",
     "report_from_pixels",
 ]
 
@@ -734,6 +737,72 @@ def _yunet_factory(
     return YuNetDetector(width=width, score_threshold=score_threshold)
 
 
+def detector_factory(
+    name: str | None,
+    custom: FaceDetectorFactory | None,
+    *,
+    width: int | None = DETECT_WIDTH,
+    score_threshold: float | None = None,
+) -> FaceDetectorFactory:
+    """The factory of the detector ``name`` names: the shipped ``yunet``'s at ``width``
+    and ``score_threshold``, or ``custom`` for ``"custom"``. ``ValueError`` when there is
+    nothing to build: no detector named, ``custom`` with none registered, a name the
+    bridge does not know."""
+    if name is None:
+        raise ValueError(
+            "no face detector is configured (face_detection.detector is null): name one — "
+            '"yunet", the shipped detector, or "custom" with a registered factory'
+        )
+    if name == "yunet":
+
+        def factory() -> FaceDetector:
+            return _yunet_factory(width, score_threshold)
+
+        return factory
+    if name == "custom":
+        if custom is None:
+            raise ValueError(
+                "face_detection.detector is 'custom' but no face detector is registered: "
+                "set FaceDetectionSettings.face_detector or call set_face_detector(...)"
+            )
+        return custom
+    raise ValueError(f"unknown face detector {name!r}")
+
+
+def build_detector(name: str | None, factory: FaceDetectorFactory) -> FaceDetector:
+    """Build a detector from ``factory`` (specs/vision/perception.md "Building the
+    detector") — blocking: a build may load a model, so callers run it on a worker
+    thread. ``BridgeError`` chaining whatever the factory raised, a ``ValueError`` of its
+    own included; ``ValueError`` when the result has no callable ``detect`` (released
+    through its ``close()`` first, if it has one)."""
+    try:
+        built = factory()
+    except Exception as e:
+        # Told apart from the result's validation here, where the factory runs: what it
+        # raises is a build failure, whatever its type.
+        raise BridgeError(
+            f"the face detector {name!r} could not be built: {type(e).__name__}: {e}"
+        ) from e
+    try:
+        return _check_face_detector(built)
+    except ValueError:
+        close_detector(built)
+        raise
+
+
+def close_detector(detector: object) -> None:
+    """Call the detector's ``close()``, when it has one (blocking: run it on a worker
+    thread). A raise is logged at ``DEBUG`` and ignored (specs/vision/perception.md
+    "Releasing the detector")."""
+    close = getattr(detector, "close", None)
+    if not callable(close):
+        return
+    try:
+        close()
+    except Exception as e:  # noqa: BLE001 - releasing is best effort
+        _logger.debug("face detection: the detector's close() failed: %s", e)
+
+
 # --- the loop -------------------------------------------------------------------------------
 
 
@@ -747,9 +816,10 @@ class FaceDetection:
     refuses). ``on_observation(faces, people)`` hears every observation, undebounced —
     its face report and the people report built from it — and every clearing of the
     tracks, with ``None`` for the faces and the people leaving as ``"stopped"``: the
-    head tracker's feed. The detector is built from its factory when
-    the loop starts, on a worker thread (a build may load a model), and validated
-    then; the daemon's own tracking is never touched.
+    head tracker's feed. The detector is the one ``start()`` is handed — the bridge's,
+    built at connect — else built from its factory when the loop starts, on a worker
+    thread (a build may load a model), and validated then; the daemon's own tracking is
+    never touched.
     """
 
     def __init__(
@@ -861,34 +931,23 @@ class FaceDetection:
     def _factory(self) -> FaceDetectorFactory:
         """The factory of the configured detector, or ``ValueError`` when the loop
         cannot run: no detector named, ``custom`` with none registered, no feed."""
-        if self._name is None:
-            raise ValueError(
-                "no face detector is configured (face_detection.detector is null): name one — "
-                '"yunet", the shipped detector, or "custom" with a registered factory'
-            )
-        if self._name == "yunet":
-            width, score_threshold = self._width, self._score_threshold
-
-            def factory() -> FaceDetector:
-                return _yunet_factory(width, score_threshold)
-
-        elif self._name == "custom":
-            if self._detector_factory is None:
-                raise ValueError(
-                    "face_detection.detector is 'custom' but no face detector is registered: "
-                    "set FaceDetectionSettings.face_detector or call set_face_detector(...)"
-                )
-            factory = self._detector_factory
-        else:
-            raise ValueError(f"unknown face detector {self._name!r}")
+        factory = detector_factory(
+            self._name,
+            self._detector_factory,
+            width=self._width,
+            score_threshold=self._score_threshold,
+        )
         if self._feed is None:
             raise ValueError("the detection loop needs the camera feed")
         return factory
 
-    async def start(self) -> None:
-        """Build the detector (on a worker thread) and start sampling the feed.
+    async def start(self, detector: FaceDetector | None = None) -> None:
+        """Start sampling the feed with ``detector``, else with one built from the
+        factory (on a worker thread).
 
-        Raises ``ValueError`` for a detector this loop cannot run (no detector named,
+        A ``detector`` handed in is the loop's from the call on: it runs it, releases it
+        when it stops (unless ``stop(keep_detector=True)`` hands it back), and releases
+        it at once when the loop is already running or cannot start. Raises ``ValueError`` for a detector this loop cannot run (no detector named,
         ``custom`` with none registered, no camera feed, a factory's result without a
         callable ``detect`` — released through its ``close()`` if it has one) and
         ``BridgeError`` chaining whatever the detector's factory raised — a model that
@@ -897,9 +956,18 @@ class FaceDetection:
         """
         async with self._transition:
             if self.running:
+                if detector is not None:
+                    await self._release(detector)
                 return
-            factory = self._factory()
-            self._detector = await self._acquire(factory)
+            try:
+                factory = self._factory()
+            except ValueError:
+                if detector is not None:
+                    await self._release(detector)
+                raise
+            self._detector = (
+                detector if detector is not None else await self._acquire(factory)
+            )
             self._new_tracks(active=False)
             self._last_detect_at = None
             self._cost_since, self._cost_calls, self._cost_total_s = None, 0, 0.0
@@ -917,16 +985,23 @@ class FaceDetection:
             self._retired = self._detector
         self._detector = None
 
-    async def stop(self) -> None:
+    async def stop(self, *, keep_detector: bool = False) -> FaceDetector | None:
         """Stop sampling and publish the inactive report. A no-op on a loop that never
         started; a stop during a ``start()`` waits for it and stops the loop it built.
-        Owned once called (specs/vision/perception.md "Lifecycle"): a cancel of the
-        caller is absorbed until the loop has stopped and its detector is released, and
-        propagates then — the switch that asked for the stop stands."""
-        if await owned(self._stop()):
+        The detector in use is released — or, with ``keep_detector``, returned instead,
+        for a later ``start(detector)``; ``None`` when there is none. Owned once called
+        (specs/vision/perception.md "Lifecycle"): a cancel of the caller is absorbed
+        until the loop has stopped and its detector is released, and propagates then —
+        the switch that asked for the stop stands (a kept detector is then released, as
+        nobody receives it)."""
+        kept: list[FaceDetector] = []
+        if await owned(self._stop(kept if keep_detector else None)):
+            for detector in kept:
+                await owned(self._release(detector))
             raise asyncio.CancelledError()
+        return kept[0] if kept else None
 
-    async def _stop(self) -> None:
+    async def _stop(self, kept: list[FaceDetector] | None = None) -> None:
         async with self._transition:
             task = self._task
             self._task = None
@@ -937,6 +1012,9 @@ class FaceDetection:
                 await asyncio.shield(asyncio.gather(*self._acquisition_cleanups))
             detector, retired = self._detector, self._retired
             self._detector = self._retired = None
+            if kept is not None and detector is not None:
+                kept.append(detector)
+                detector = None
             for released in (retired, detector):
                 if released is not None:
                     await self._release(released)
@@ -945,25 +1023,15 @@ class FaceDetection:
             self._new_tracks(active=False)
 
     async def _acquire(self, factory: FaceDetectorFactory) -> FaceDetector:
-        build = asyncio.create_task(asyncio.to_thread(factory))
+        build = asyncio.create_task(
+            asyncio.to_thread(build_detector, self._name, factory)
+        )
         try:
-            built = await asyncio.shield(build)
+            return await asyncio.shield(build)
         except asyncio.CancelledError:
             cleanup = asyncio.create_task(self._discard_acquisition(build))
             self._acquisition_cleanups.add(cleanup)
             cleanup.add_done_callback(self._acquisition_cleanups.discard)
-            raise
-        except Exception as e:
-            # Told apart from the result's validation here, where the factory runs: what
-            # it raises is a build failure, whatever its type.
-            raise BridgeError(
-                f"the face detector {self._name!r} could not be built: "
-                f"{type(e).__name__}: {e}"
-            ) from e
-        try:
-            return _check_face_detector(built)
-        except ValueError:
-            await self._release(built)
             raise
 
     async def _discard_acquisition(self, build: asyncio.Task[FaceDetector]) -> None:
@@ -980,14 +1048,8 @@ class FaceDetection:
         await asyncio.to_thread(self._close_detector, detector)
 
     def _close_detector(self, detector: object) -> None:
-        close = getattr(detector, "close", None)
-        if not callable(close):
-            return
-        try:
-            with self._detector_lock:
-                close()
-        except Exception as e:  # noqa: BLE001 - releasing is best effort
-            _logger.debug("face detection: the detector's close() failed: %s", e)
+        with self._detector_lock:
+            close_detector(detector)
 
     def _locked_detect(
         self, detector: FaceDetector, image: npt.NDArray[np.uint8], ts: float

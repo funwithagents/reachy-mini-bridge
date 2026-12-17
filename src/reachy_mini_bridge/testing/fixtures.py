@@ -43,14 +43,12 @@ from typing import cast
 import pytest
 
 from reachy_mini_bridge.bridge import ReachyMiniBridge, _daemon_kinematics_engine
-from reachy_mini_bridge.camera import CameraFeed
 from reachy_mini_bridge.config import (
     DaemonConfig,
     FaceDetectionSettings,
     ReachyMiniConfig,
 )
 from reachy_mini_bridge.errors import SimSceneError
-from reachy_mini_bridge.microphone import MicFeed
 from reachy_mini_bridge.robot import AnyReachyMini
 from reachy_mini_bridge.sim_displays import fetch_face_markers
 from reachy_mini_bridge.testing import _daemon, hooks
@@ -74,58 +72,16 @@ from reachy_mini_bridge.testing.support import (
 
 MARKER = "requires"
 
-_AUDIO_PROBE_TIMEOUT = 5.0
-# The audio probe reads the bridge's mic feed, the one reader of upstream's one-shot
-# `get_audio_sample()` (specs/audio/microphone.md), for the same reason the camera probe
-# reads the camera feed: a second reader beside it would split the capture.
-# The camera probe reads the bridge's camera feed — the one reader of upstream's one-shot
-# `get_frame()` (specs/vision/camera.md) — never `get_frame()` itself: the feed's thread
-# loops that call from the moment the bridge starts, and two readers of it starve each
-# other silently (measured 2026-10-05: probing `get_frame()` beside the feed lost the
-# camera for one CI run in two, for the whole run — the probe runs once per run). A
-# fresh session's first frame usually arrives within a second, more than two on a daemon
-# that has served sessions before; 5 s is cheap once per run. Headless on macOS no frame
-# ever comes.
-_CAMERA_PROBE_TIMEOUT = 5.0
+# The capabilities the bridge checks itself at connect (specs/core/bridge.md "The
+# checks"): the harness reads them from `bridge.capabilities` and never reads the camera
+# or the microphone itself — the bridge's check, then its feeds, are the one reader of
+# upstream's one-shot `get_frame()` and `get_audio_sample()`, and a second reader beside
+# them starves one or the other silently (measured 2026-10-05: probing `get_frame()`
+# beside the feed lost the camera for one CI run in two).
+_BRIDGE_CHECKED = frozenset({"motion", "audio", "camera"})
 
 
 # --- capability probing (against the live daemon, at setup) ---
-
-
-def _probe_audio(mic: MicFeed) -> bool:
-    """True if the bridge's mic feed publishes a non-empty chunk within the timeout.
-
-    Runs after the bridge's ``MediaSession`` has started recording and playback, and never
-    starts or stops the pipeline itself: upstream records and plays through one shared
-    pipeline whose device binding does not survive a restart on macOS — a stop/start
-    reopens both on the system default speaker and mic (docs/internals/upstream-sdk-notes.md).
-    Read on the feed, the one reader of ``get_audio_sample()`` — never beside it.
-    """
-    try:
-        deadline = time.perf_counter() + _AUDIO_PROBE_TIMEOUT
-        while time.perf_counter() < deadline:
-            chunk = mic.latest()
-            if chunk is not None and chunk.samples.size > 0:
-                return True
-            time.sleep(0.1)
-        return False
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _probe_camera(feed: CameraFeed) -> bool:
-    """True if the bridge's camera feed publishes a frame within the timeout (the sim
-    needs a GL context for one; a robot always has one). Read on the feed, the one reader
-    of upstream's ``get_frame()`` — never on ``get_frame()`` beside it."""
-    try:
-        deadline = time.perf_counter() + _CAMERA_PROBE_TIMEOUT
-        while time.perf_counter() < deadline:
-            if feed.latest() is not None:
-                return True
-            time.sleep(0.1)
-        return False
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _is_simulation(robot: AnyReachyMini) -> bool:
@@ -187,30 +143,22 @@ def _probe_face_markers(host: str, port: int) -> bool:
 def _probe_capabilities(
     robot: AnyReachyMini,
     address: tuple[str, int] | None = None,
-    camera: CameraFeed | None = None,
-    mic: MicFeed | None = None,
+    checked: frozenset[str] = frozenset(),
     kinds: tuple[str, ...] = ("face",),
 ) -> frozenset[str]:
     """Probe what the live daemon can actually do — never inferred from backend type.
 
-    Environment quirks decide: audio needs a recording session (the bridge's), the sim camera
-    needs a GL context, honored motor states need hardware, gravity compensation needs hardware on the Placo kinematics engine,
-    etc. `props:<kind>` (probed at `address`, the daemon's HTTP port) means the daemon's
-    scene carries that kind's props — `props:face` the bridge's pool of portraits;
-    `face_markers` that it draws the faces the bridge sends it. `doa` (mic-array direction of arrival) is robot-only
-    and reserved — left unprobed, so `requires_caps("doa")` skips on sim.
+    `motion`, `audio` and `camera` are the bridge's own checks at connect, handed in as
+    ``checked`` (its ``capabilities``): the backend's status, a chunk from the
+    microphone on the open media session, a first frame — the sim camera needs a GL
+    context for one. The harness probes the rest: honored motor states need hardware,
+    gravity compensation needs hardware on the Placo kinematics engine, `props:<kind>`
+    (probed at `address`, the daemon's HTTP port) means the daemon's scene carries that
+    kind's props — `props:face` the bridge's pool of portraits; `face_markers` that it
+    draws the faces the bridge sends it. `doa` (mic-array direction of arrival) is
+    robot-only and reserved — left unprobed, so `requires_caps("doa")` skips on sim.
     """
-    caps: set[str] = set()
-    try:
-        if robot.client.get_status().backend_status is not None:
-            caps.add("motion")
-    except Exception:  # noqa: BLE001, S110  (no status ⇒ no motion cap)
-        pass
-
-    if mic is not None and _probe_audio(mic):
-        caps.add("audio")
-    if camera is not None and _probe_camera(camera):
-        caps.add("camera")
+    caps: set[str] = set(checked & _BRIDGE_CHECKED)
     if _probe_motor_states(robot):
         caps.add("motor_states")
     if _probe_gravity_compensation(robot):
@@ -271,7 +219,7 @@ def probed_capabilities(
     kind of the run's scene, and every probe the run declared."""
     if address not in _PROBED:
         caps = _probe_capabilities(
-            bridge.robot, address, bridge.camera, bridge.mic, _declared.kinds
+            bridge.robot, address, bridge.capabilities, _declared.kinds
         )
         _PROBED[address] = caps | _probe_declared(bridge)
     return _PROBED[address]
@@ -344,9 +292,10 @@ def live_bridge(
     is an asyncio task, its observables publish on the loop thread); a test runs its
     coroutines on that loop through ``live_bridge.run(...)``, never ``asyncio.run``.
 
-    Probing happens after ``start()``, on the media pipeline the bridge's MediaSession
-    already started, which the probes leave running (see ``_probe_audio``) — once per
-    run: a later module's session reuses the set (``probed_capabilities``).
+    Probing happens after ``start()``: ``motion``, ``audio`` and ``camera`` are the
+    bridge's own checks at connect, read from ``bridge.capabilities``; the harness's own
+    probes read the daemon's status and routes, and none touches the media pipeline —
+    once per run: a later module's session reuses the set (``probed_capabilities``).
     """
     host, port = live_daemon
     bridge = ReachyMiniBridge(_harness_config(host, port))

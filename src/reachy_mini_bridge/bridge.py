@@ -37,10 +37,12 @@ from opentelemetry.util.types import AttributeValue
 from reachy_mini.motion.move import Move
 
 from . import audio_devices, tracing
+from . import camera as _camera
 from . import daemon as _daemon
+from . import microphone as _microphone
 from . import robot as _robot
 from .audio import MediaSession, SoundToken, TTSEngineSynthesizer, cancel_safe_step
-from .camera import CameraFeed, frame_reader
+from .camera import CameraFeed, first_frame, frame_reader
 from .concurrency import owned
 from .config import (
     DAEMON_INFO_ROUTE,
@@ -66,11 +68,14 @@ from .face_detection import (
     FaceDetection,
     FaceReport,
     PeopleReport,
+    build_detector,
     check_face_detector_factory,
+    close_detector,
+    detector_factory,
 )
 from .fake_reachy_mini import FakeReachyMini
 from .head_tracking import CameraModel, HeadTracker, HeadTrackingReport
-from .microphone import MicFeed
+from .microphone import MicFeed, first_chunk
 from .motion import NEUTRAL_ANTENNAS, NEUTRAL_BODY_YAW, NEUTRAL_HEAD, MotionSession
 from .observable import CHANGE_HISTORY, Observable
 from .robot import build_robot
@@ -83,7 +88,7 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
     from .audio import SpeechSynthesizer
-    from .face_detection import FaceDetectorFactory
+    from .face_detection import FaceDetector, FaceDetectorFactory
     from .motion import IdleMode, IdleMoveFactory
     from .robot import AnyReachyMini
 
@@ -396,10 +401,26 @@ class ReachyMiniBridge:
                     "the configured `tts` block could not be built: %s",
                     self._synthesizer_error,
                 )
+        # The connection (specs/core/bridge.md "Lifecycle"): its exit stack — the bridge
+        # is connected exactly while it is set — the robot, the media session, how the
+        # daemon runs, its camera model and what the checks at connect found.
+        self._connection: AsyncExitStack | None = None
         self._robot: AnyReachyMini | None = None
         self._media: MediaSession | None = None
-        self._motion: MotionSession | None = None
+        self._connection_camera_model: CameraModel | None = None
+        self._capabilities: frozenset[str] = frozenset()
+        # The detector built at connect: held while no loop runs it, handed to the
+        # loop at start and taken back at stop; released at disconnect.
+        self._held_detector: FaceDetector | None = None
+        self._connect_detector: FaceDetector | None = None
+        self._connect_detector_factory: FaceDetectorFactory | None = None
+        # The session: its exit stack — the bridge runs exactly while it is set — and
+        # whether its start() made the connection, which its stop() then closes.
         self._exit_stack: AsyncExitStack | None = None
+        self._connected_by_start = False
+        # The media session as the verbs see it: set while the bridge runs.
+        self._session_media: MediaSession | None = None
+        self._motion: MotionSession | None = None
         # The emotions library: loaded lazily, once per connection (see _get_recorded_moves).
         self._recorded_moves_future: asyncio.Future[Any] | None = None
         # The bridge's record of the wobbling mode (upstream has no getter).
@@ -462,7 +483,8 @@ class ReachyMiniBridge:
         # consumer wires to it before entry; bound to the robot and started at entry.
         self._camera = CameraFeed()
         # The mic feed (specs/audio/microphone.md): likewise from construction; the media
-        # session binds and starts it at entry, right after the recording.
+        # session binds it at connect, right after the recording, and each session
+        # starts it first and stops it last.
         self._mic = MicFeed()
 
     # --- config-based constructors (mirroring ReachyMiniConfig's trio) ---
@@ -533,19 +555,19 @@ class ReachyMiniBridge:
     def robot(self) -> AnyReachyMini:
         """The underlying robot object — full native ``ReachyMini`` on real/sim.
 
-        Available only while entered (the robot is built and connected on
-        ``start()``); raises :class:`BridgeError` otherwise.
+        Available while connected (the robot is built and connected on ``connect()``,
+        or the ``start()`` that connects); raises :class:`BridgeError` otherwise.
         """
         if self._robot is None:
             raise BridgeError(
-                "the robot is only available while the bridge runs (`await bridge.start()`, or `async with ReachyMiniBridge(...)`)"
+                "the robot is only available while the bridge is connected (`await bridge.connect()` or `await bridge.start()`, or `async with ReachyMiniBridge(...)`)"
             )
         return self._robot
 
     @property
     def daemon(self) -> DaemonInfo | None:
-        """How the session's daemon runs, as it reports it; ``None`` outside a session
-        (specs/daemon/daemon.md "What the daemon reports")."""
+        """How the connection's daemon runs, as it reports it; ``None`` while not
+        connected (specs/daemon/daemon.md "What the daemon reports")."""
         return self._daemon_info
 
     @property
@@ -554,11 +576,13 @@ class ReachyMiniBridge:
         return self.robot
 
     def _require_media(self) -> MediaSession:
-        if self._media is None:
+        # The media session is the connection's, but the verbs reach it only while the
+        # bridge runs (specs/core/bridge.md "Lifecycle": a connected bridge acts on nothing).
+        if self._session_media is None:
             raise BridgeError(
                 "the media session is only available while the bridge runs (`await bridge.start()`, or `async with ReachyMiniBridge(...)`)"
             )
-        return self._media
+        return self._session_media
 
     def _require_motion(self) -> MotionSession:
         if self._motion is None:
@@ -567,20 +591,28 @@ class ReachyMiniBridge:
             )
         return self._motion
 
+    def _require_running(self, verb: str) -> None:
+        if self._exit_stack is None:
+            raise BridgeError(
+                f"{verb} is only available while the bridge runs (`await bridge.start()`, or `async with ReachyMiniBridge(...)`)"
+            )
+
     # --- lifecycle ---
 
-    async def start(self) -> None:
-        """Bring the session up, in order: the managed daemon (when configured), the
-        robot, the media session, the camera feed, wobbling, the detection loop with
-        the head tracker, the motion session (specs/core/bridge.md "Lifecycle"). A
-        failure — or a cancel — at any step unwinds what already started, and
-        ``BridgeError`` is raised on a bridge already running."""
-        if self._exit_stack is not None:
-            raise BridgeError("ReachyMiniBridge is already running")
+    async def connect(self) -> None:
+        """Get everything ready without running anything (specs/core/bridge.md
+        "Lifecycle"): the managed daemon (when configured), the robot connection, the
+        media session, how the daemon runs, one passive check of each part — published
+        as :attr:`capabilities` — the emotions library, and the detector when the config
+        asks for detection. Sends the robot no command and starts no thread of the
+        bridge's. A failure — or a cancel — at any step unwinds what already came up;
+        ``BridgeError`` on a bridge already connected. A part that does not answer its
+        check is left out of :attr:`capabilities` with a warning, not a failure."""
+        if self._connection is not None:
+            raise BridgeError("ReachyMiniBridge is already connected")
         cfg = self._config
-        if cfg.face_detection.detector is None and (
-            self._face_detection_wanted or self._tracking.enabled
-        ):
+        wants_detection = self._face_detection_wanted or self._tracking.enabled
+        if cfg.face_detection.detector is None and wants_detection:
             # A config assembled in code can say what `from_dict` refuses
             # (specs/core/config.md "Validation rules"); refused here, before anything starts.
             raise ValueError(_NO_DETECTOR_MESSAGE)
@@ -606,7 +638,7 @@ class ReachyMiniBridge:
             # The launcher's report, read before the client is built: on a daemon on this
             # machine, the audio devices it reports are the ones the client opens, and an
             # output it discards the client discards too (specs/audio/audio.md "The
-            # robot's audio devices"), for the whole session.
+            # robot's audio devices"), for the whole connection.
             report: object = None
             if cfg.backend != "fake":
                 host, port = _daemon_address(cfg.effective_robot_options())
@@ -631,10 +663,231 @@ class ReachyMiniBridge:
                 asyncio.to_thread, lambda: robot.__exit__(None, None, None)
             )
             self._robot = robot
+            # Opened once per connection (specs/audio/audio.md): a stop-then-start of
+            # upstream's audio pipeline reopens it on the host's default devices on macOS.
             media = MediaSession(robot, audio_config=cfg.audio.xvf3800, mic=self._mic)
             await media.start()
             stack.push_async_callback(media.stop)
             self._media = media
+            info = await self._start_daemon_info(robot, report)
+            # One camera model per connection (specs/motion/head_tracking.md "The aim"):
+            # the tracker aims with it, the detection loop turns face sizes into
+            # distances with it (specs/vision/perception.md "The face report"), the
+            # face markers place faces with it.
+            self._connection_camera_model = self._camera_model(robot, info)
+            capabilities = await self._check_parts(robot)
+            if await self._load_emotions():
+                capabilities.add("emotions")
+            name = cfg.face_detection.detector
+            if name is not None and wants_detection:
+                # The model loads here, ahead of the session that samples with it
+                # (specs/vision/perception.md "Building the detector").
+                stack.push_async_callback(self._release_held_detector)
+                factory = detector_factory(
+                    name,
+                    self._face_detector,
+                    width=cfg.face_detection.width,
+                    score_threshold=cfg.face_detection.score_threshold,
+                )
+                built = await cancel_safe_step(
+                    lambda: build_detector(name, factory), close_detector
+                )
+                self._held_detector = self._connect_detector = built
+                self._connect_detector_factory = self._face_detector
+        except BaseException as exc:
+            self._clear_connection()
+            # The unwind is owned past any further cancel (nothing is leaked).
+            interrupted = await owned(stack.aclose())
+            if interrupted and not isinstance(exc, asyncio.CancelledError):
+                raise asyncio.CancelledError() from exc
+            raise
+        self._capabilities = frozenset(capabilities)
+        self._connection = stack.pop_all()
+
+    async def disconnect(self) -> None:
+        """Let go of the connection (specs/core/bridge.md "Lifecycle"): a running session
+        stopped first, as :meth:`stop` does; then the detector released, the media
+        session closed, the robot disconnected and an owned daemon stopped, each even
+        when another fails. A no-op on a bridge that is not connected; :meth:`connect`
+        or :meth:`start` may follow. Owned once begun: a cancel arriving meanwhile is
+        absorbed until every step has run, and propagates then."""
+        if self._connection is None:
+            return
+        if self._exit_stack is not None:
+            self._connected_by_start = True  # the session's stop disconnects after it
+            await self.stop()
+            return
+        if await owned(self._disconnect()):
+            raise asyncio.CancelledError()
+
+    async def _disconnect(self) -> None:
+        stack = self._connection
+        if stack is None:
+            return
+        # Read as not connected even if a teardown step raises.
+        self._connection = None
+        self._clear_connection()
+        await stack.aclose()
+
+    def _clear_connection(self) -> None:
+        """Forget the connection's state; its teardown callbacks hold what they undo."""
+        self._robot = None
+        self._media = None
+        self._daemon_info = None
+        self._connection_camera_model = None
+        self._capabilities = frozenset()
+        self._recorded_moves_future = None
+        self._connect_detector = None
+        self._connect_detector_factory = None
+
+    async def _release_held_detector(self) -> None:
+        """Release the detector the connection holds, if any; a connection-stack step."""
+        held, self._held_detector = self._held_detector, None
+        if held is not None:
+            await asyncio.to_thread(close_detector, held)
+
+    def _take_held_detector(self) -> FaceDetector | None:
+        """Hand the connection's detector to the detection loop, which owns it then."""
+        held, self._held_detector = self._held_detector, None
+        return held
+
+    async def _check_parts(self, robot: AnyReachyMini) -> set[str]:
+        """The checks at connect (specs/core/bridge.md "The checks"): one passive reading
+        of each part, through the calls the feeds loop later — the feeds are not
+        running, so each call still has one reader. Observes and never acts; a part
+        that does not answer is logged and left out."""
+        capabilities: set[str] = set()
+        mode: str | None = None
+        try:
+            backend = await asyncio.to_thread(
+                lambda: robot.client.get_status().backend_status
+            )
+        except Exception as e:  # noqa: BLE001 - a check reports, it never fails the connect
+            _logger.debug("connect: reading the daemon's status failed: %s", e)
+            backend = None
+        if backend is None:
+            _logger.warning(
+                "connect: the daemon reports no backend status; the bridge runs "
+                "without `motion`"
+            )
+        else:
+            capabilities.add("motion")
+            raw_mode = backend.motor_control_mode
+            mode = str(getattr(raw_mode, "value", raw_mode))
+        frame, heard = await asyncio.gather(
+            self._check_camera(robot), self._check_microphone(robot)
+        )
+        if frame is not None:
+            capabilities.add("camera")
+        if heard:
+            capabilities.add("audio")
+        size = None if frame is None else f"{frame.shape[1]}x{frame.shape[0]}"
+        media = robot.media
+        microphone = (
+            f"{media.get_input_audio_samplerate()} Hz x {media.get_input_channels()}"
+            if heard
+            else None
+        )
+        _logger.info(
+            "connected: backend %s, motors %s, camera %s, microphone %s",
+            self._config.backend,
+            mode,
+            size,
+            microphone,
+        )
+        return capabilities
+
+    async def _check_camera(self, robot: AnyReachyMini) -> Any:
+        """A first frame, or ``None``: at once when the client holds no camera."""
+        media = getattr(robot, "media", None)
+        if getattr(media, "camera", None) is None:
+            _logger.warning(
+                "connect: the client holds no camera; the bridge runs without `camera`"
+            )
+            return None
+        reader = frame_reader(robot)
+        timeout = _camera.CAMERA_CHECK_S
+        frame = await cancel_safe_step(
+            lambda: first_frame(reader, timeout), lambda _: None
+        )
+        if frame is None:
+            _logger.warning(
+                "connect: the camera delivered no frame within %.0f s; the bridge runs "
+                "without `camera`",
+                timeout,
+            )
+        return frame
+
+    async def _check_microphone(self, robot: AnyReachyMini) -> bool:
+        """Whether the microphone delivers a chunk; silence is a chunk. ``False`` at once
+        when the client holds no audio."""
+        if getattr(robot.media, "audio", None) is None:
+            _logger.warning(
+                "connect: the client holds no audio; the bridge runs without `audio`"
+            )
+            return False
+        read_sample = robot.media.get_audio_sample
+        timeout = _microphone.MIC_CHECK_S
+        heard = await cancel_safe_step(
+            lambda: first_chunk(read_sample, timeout), lambda _: None
+        )
+        if not heard:
+            _logger.warning(
+                "connect: the microphone delivered no chunk within %.0f s; the bridge "
+                "runs without `audio`",
+                timeout,
+            )
+        return heard
+
+    async def _load_emotions(self) -> bool:
+        """Load the emotions library for the connection; a failure is a warning, and the
+        first ``list_emotions`` / ``play_emotion`` tries again."""
+        try:
+            await self._get_recorded_moves()
+        except Exception as e:  # noqa: BLE001 - reported as a missing capability
+            _logger.warning(
+                "connect: the emotions library could not be loaded (%s); the bridge "
+                "runs without `emotions`",
+                e,
+            )
+            return False
+        return True
+
+    async def start(self) -> None:
+        """Start the session (specs/core/bridge.md "Lifecycle"), connecting first when
+        the bridge is not connected: the mic feed, the camera feed, wobbling, the
+        detection loop with the head tracker, the face markers, the motion session. A
+        failure — or a cancel — at any step unwinds what already started, back to where
+        ``start()`` found the bridge; ``BridgeError`` on a bridge already running."""
+        if self._exit_stack is not None:
+            raise BridgeError("ReachyMiniBridge is already running")
+        connecting = self._connection is None
+        if connecting:
+            await self.connect()
+        try:
+            await self._start_session()
+        except BaseException as exc:
+            if connecting:
+                interrupted = await owned(self._disconnect())
+                if interrupted and not isinstance(exc, asyncio.CancelledError):
+                    raise asyncio.CancelledError() from exc
+            raise
+        self._connected_by_start = connecting
+
+    async def _start_session(self) -> None:
+        cfg = self._config
+        robot, media = self._robot, self._media
+        camera_model = self._connection_camera_model
+        info = self._daemon_info
+        assert robot is not None and media is not None  # connected
+        assert camera_model is not None and info is not None
+        stack = AsyncExitStack()
+        try:
+            # The mic feed first (specs/audio/microphone.md): its start discards what the
+            # capture queued while nobody read; its stop unwinds last, inside the
+            # recording the connection holds.
+            await self._mic.start()
+            stack.push_async_callback(self._mic.stop)
 
             def stop_emotion_sound(token: object) -> None:
                 if isinstance(token, SoundToken):
@@ -659,8 +912,8 @@ class ReachyMiniBridge:
                 max_tilt_deg=cfg.motion.max_tilt_deg,
             )
             # The camera feed (specs/vision/camera.md "Lifecycle"): the one reader of the
-            # camera, started right after the media session and stopped right before it
-            # is torn down; `latest()` reads None again from then on.
+            # camera, started after the mic feed and stopped before it; `latest()` reads
+            # None again from then on.
             camera = self._camera
             camera.bind(frame_reader(robot), motion.head_pose_at)
             await camera.start()
@@ -671,13 +924,7 @@ class ReachyMiniBridge:
             stack.push_async_callback(wobbling.stop)
             if cfg.motion.wobbling:
                 await self.set_wobbling(True)
-            motors_enabled = await self.get_motors_state() == "enabled"
-            info = await self._start_daemon_info(robot, report)
-            # One camera model per session (specs/motion/head_tracking.md "The aim"): the
-            # tracker aims with it, the detection loop turns face sizes into distances
-            # with it (specs/vision/perception.md "The face report"), the face
-            # markers place faces with it.
-            camera_model = self._camera_model(robot, info)
+            motors_enabled = await self._motors_state(robot) == "enabled"
             self._tracker = HeadTracker(
                 camera_model,
                 history=motion.head_pose_history,
@@ -689,7 +936,8 @@ class ReachyMiniBridge:
                 self._tracker.start()
             # The detection loop (specs/vision/perception.md "Lifecycle"), feeding the
             # tracker while tracking is on: the configured detector (the shipped
-            # `yunet`, or the registered custom one) over the camera feed.
+            # `yunet`, or the registered custom one) over the camera feed, the one
+            # `connect()` built handed over.
             detection = FaceDetection(
                 detector=cfg.face_detection.detector,
                 faces=self._faces,
@@ -712,7 +960,7 @@ class ReachyMiniBridge:
             # Exits after the motion session, before wobbling's cleanup.
             stack.push_async_callback(self._stop_detection)
             if self._face_detection_wanted or self._tracking.enabled:
-                await detection.start()
+                await detection.start(self._take_held_detector())
             # The sim's face markers (specs/daemon/sim_displays.md): the faces sent to the
             # daemon's viewer. Exits after the motion session, before the detection loop.
             daemon_displays = info.sim_displays
@@ -744,15 +992,11 @@ class ReachyMiniBridge:
             stack.push_async_callback(commands.drain)
             if motors_enabled:
                 motion.resume()
+            self._session_media = media
         except BaseException as exc:
             if self._wobbling_session is not None:
                 self._wobbling_session.closing = True
-            self._robot = None
-            self._media = None
-            self._motion = None
-            self._motor_commands = None
-            self._tracker = None
-            self._daemon_info = None
+            self._clear_session()
             # The stack's callbacks read the mode records (wobbling left on is disabled),
             # so they are cleared only once it has unwound. The unwind is owned past any
             # further cancel (specs/core/bridge.md "Lifecycle": nothing is leaked) — a
@@ -769,30 +1013,43 @@ class ReachyMiniBridge:
             raise
         self._exit_stack = stack.pop_all()
 
+    def _clear_session(self) -> None:
+        """Forget the session's state; its teardown callbacks hold what they undo."""
+        self._session_media = None
+        self._motion = None
+        self._motor_commands = None
+        self._tracker = None
+
     async def stop(self) -> None:
         """Tear the session down in reverse — the motion session first (easing to
-        neutral), the detection loop, wobbling, the camera feed, the media session, the
-        robot, an owned daemon — each even when another fails, and reset the modes to
-        the config's values so ``start()`` may follow. A no-op on a bridge that is not
-        running. Owned once begun (specs/core/bridge.md "Lifecycle"): a cancel arriving
-        meanwhile is absorbed until every step has run — the motion thread joined before
-        the connection closes — and propagates then."""
+        neutral), the detection loop, wobbling, the camera feed, the mic feed — each
+        even when another fails, and reset the modes to the config's values so
+        ``start()`` may follow; then, when this session's ``start()`` did the
+        connecting, disconnect as :meth:`disconnect` does. A no-op on a bridge that is
+        not running. Owned once begun (specs/core/bridge.md "Lifecycle"): a cancel
+        arriving meanwhile is absorbed until every step has run — the motion thread
+        joined before the connection closes — and propagates then."""
         stack = self._exit_stack
         if stack is None:
             return
         # Read as not running even if a teardown step raises.
         self._exit_stack = None
+        disconnecting, self._connected_by_start = self._connected_by_start, False
         if self._wobbling_session is not None:
             self._wobbling_session.closing = True
-        self._robot = None
-        self._media = None
-        self._motion = None
-        self._motor_commands = None
-        self._tracker = None
-        self._daemon_info = None
-        self._recorded_moves_future = None
+        self._clear_session()
+        interrupted = False
         try:
-            interrupted = await owned(stack.aclose())
+            interrupted = await owned(self._close_session(stack))
+        finally:
+            if disconnecting and await owned(self._disconnect()):
+                interrupted = True
+        if interrupted:
+            raise asyncio.CancelledError()
+
+    async def _close_session(self, stack: AsyncExitStack) -> None:
+        try:
+            await stack.aclose()
         finally:
             self._wobbling_session = None
             self._tracking = self._config.motion.tracking
@@ -810,8 +1067,13 @@ class ReachyMiniBridge:
             if self._people.value.active or self._people.value.people:
                 self._people.set(PeopleReport.inactive())
             self._reset_head_tracking()
-        if interrupted:
-            raise asyncio.CancelledError()
+        if (
+            self._held_detector is not None
+            and self._config.face_detection.detector == "custom"
+            and self._face_detector is not self._connect_detector_factory
+        ):
+            # Built from a factory no longer in force: the next session builds its own.
+            await self._release_held_detector()
 
     def _reset_head_tracking(self) -> None:
         """Publish the inactive head tracking report, once, when a session ends."""
@@ -819,9 +1081,23 @@ class ReachyMiniBridge:
             self._head_tracking.set(HeadTrackingReport.inactive())
 
     @property
+    def connected(self) -> bool:
+        """Whether the connection is up: between a ``connect()`` (or the connecting
+        ``start()``) that returned and ``disconnect()`` (or that session's ``stop()``).
+        A running bridge is connected."""
+        return self._connection is not None
+
+    @property
     def running(self) -> bool:
         """Whether the session is up: between a ``start()`` that returned and ``stop()``."""
         return self._exit_stack is not None
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """What the connection's checks found (specs/core/bridge.md "The checks"):
+        ``"motion"``, ``"camera"``, ``"audio"``, ``"emotions"`` — each present when that
+        part answered at connect; empty on a bridge that is not connected."""
+        return self._capabilities
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -831,10 +1107,19 @@ class ReachyMiniBridge:
         await self.stop()
 
     async def _stop_detection(self) -> None:
-        """Stop the detection loop and publish the inactive report; an exit-stack step."""
+        """Stop the detection loop and publish the inactive report; a session-stack step.
+        The detector ``connect()`` built is kept for the connection's next session; any
+        other is released."""
         detection = self._detection
-        if detection is not None:
-            await detection.stop()
+        if detection is None:
+            return
+        kept = await detection.stop(keep_detector=True)
+        if kept is None:
+            return
+        if kept is self._connect_detector and self._held_detector is None:
+            self._held_detector = kept
+        else:
+            await asyncio.to_thread(close_detector, kept)
 
     def _daemon_address(self) -> tuple[str, int]:
         """The daemon's HTTP address: the robot options' host and port, else the local
@@ -900,7 +1185,7 @@ class ReachyMiniBridge:
         async with self._detection_sync:
             wanted = self._face_detection_wanted or self._tracking.enabled
             if wanted and not detection.running:
-                await detection.start()
+                await detection.start(self._take_held_detector())
             elif not wanted and detection.running:
                 await detection.stop()
 
@@ -911,9 +1196,15 @@ class ReachyMiniBridge:
         ``gravity_compensation``.
 
         Reads the daemon's ``motor_control_mode`` the way the SDK itself does (via the
-        daemon client), so it reflects the *actual* state, not an assumption.
+        daemon client), so it reflects the *actual* state, not an assumption. Needs a
+        running bridge (:class:`BridgeError` otherwise).
         """
-        status = await asyncio.to_thread(self.robot.client.get_status)
+        self._require_running("get_motors_state")
+        return await self._motors_state(self.robot)
+
+    @staticmethod
+    async def _motors_state(robot: AnyReachyMini) -> str:
+        status = await asyncio.to_thread(robot.client.get_status)
         backend = status.backend_status
         if backend is None:
             raise BridgeError(
@@ -1002,6 +1293,7 @@ class ReachyMiniBridge:
 
     async def list_emotions(self) -> list[str]:
         """Names of the recorded moves in the emotions library."""
+        self._require_running("list_emotions")
         moves = await self._get_recorded_moves()
         return list(moves.list_moves())
 
@@ -1397,7 +1689,11 @@ class ReachyMiniBridge:
                 "runs it: stop head tracking and face detection first"
             )
         self._face_detector = factory
-        if detection is None or self._config.face_detection.detector != "custom":
+        if self._config.face_detection.detector != "custom":
+            return
+        # A detector the connection holds was built from the factory replaced.
+        await self._release_held_detector()
+        if detection is None:
             return
         detection.restart(factory)
         if factory is not None:

@@ -34,12 +34,14 @@ if TYPE_CHECKING:
     from .robot import AnyReachyMini
 
 __all__ = [
+    "CAMERA_CHECK_S",
     "CAMERA_DOWN_S",
     "CAMERA_RETRY_S",
     "CameraFeed",
     "CameraFrame",
     "FrameReader",
     "PoseAt",
+    "first_frame",
     "frame_reader",
 ]
 
@@ -55,6 +57,10 @@ CAMERA_DOWN_S = 5.0
 # at once (upstream's get_frame() on a client built without a camera) no longer spins the
 # thread; one that waited inside the call (the GStreamer reader's 20 ms) pays nothing.
 CAMERA_EMPTY_S = 0.02
+# How long the camera's check at connect waits for a first frame (specs/vision/camera.md
+# "The first frame, checked at connect"): a fresh connection's first frame can take more
+# than 2 s on a daemon that has served sessions before.
+CAMERA_CHECK_S = 5.0
 
 # What the feed reads: the next frame as ``(image, capture_time)`` — ``capture_time`` the
 # frame's time on ``time.perf_counter()``'s clock when the backend knows it, ``None`` when
@@ -102,6 +108,32 @@ def frame_reader(robot: AnyReachyMini) -> FrameReader:
         return None if image is None else (image, None)
 
     return read
+
+
+def first_frame(
+    read_frame: FrameReader, timeout: float
+) -> npt.NDArray[np.uint8] | None:
+    """The camera's check at connect (specs/vision/camera.md "The first frame, checked at
+    connect"): loop ``read_frame`` — the feed's reader, before the feed runs, so the read
+    still has one reader — paced like the feed's empty passes, until a frame comes back
+    or ``timeout`` runs out. Returns the frame's image, or ``None``. Blocking: run it on a
+    worker thread. A read that raises counts as no frame and is tried again."""
+    deadline = time.perf_counter() + timeout
+    while True:
+        read_at = time.perf_counter()
+        try:
+            got = read_frame()
+        except Exception as e:  # noqa: BLE001 - a failed read is one more empty pass
+            _logger.debug("camera check: read failed: %s", e)
+            got = None
+        if got is not None:
+            return got[0]
+        now = time.perf_counter()
+        if now >= deadline:
+            return None
+        waited = now - read_at
+        if waited < CAMERA_EMPTY_S:
+            time.sleep(min(CAMERA_EMPTY_S - waited, deadline - now))
 
 
 class CameraFeed:

@@ -14,7 +14,7 @@ tests:
 
 # Mic feed — the one reader of the robot's microphone (`microphone.py`)
 
-**Status:** Implemented
+**Status:** Updated
 
 ## Purpose
 
@@ -51,7 +51,9 @@ MicFeed()
 
 - **One thread, one reader.** `start()` spawns the reader thread, which loops `read_sample()` — `robot.media.get_audio_sample`, the only call site of it in the bridge — and, for every chunk it gets back, stamps it (`seq`, `ts`) and publishes it into the ring. A `None` is one more pass, paced to `MIC_EMPTY_S = 0.01` s (one chunk): a read that waited at least that long inside the call (upstream waits up to 20 ms) runs again at once, a read that returned sooner waits out the difference on the stop event, so an empty feed never spins. A read that raises is logged at `DEBUG`, retried after `MIC_RETRY_S = 0.1` s, and a read that keeps raising for `MIC_DOWN_S = 5` s logs one `WARNING` (and one `INFO` when chunks return) — the camera feed's rules. `stop()` sets the stop event, joins the thread off the event loop (`asyncio.to_thread`), ends every subscriber and resets `latest()` to `None`; a `stop()` on a feed that is not running is a no-op; the thread is a daemon thread.
 - **The ring.** The feed keeps the last `MIC_RING_CHUNKS = 200` chunks — 2 s at upstream's 10 ms chunks, about 256 KB of stereo float32 — in a fixed array: chunk `seq` lives in slot `seq % MIC_RING_CHUNKS` until chunk `seq + MIC_RING_CHUNKS` overwrites it. Publishing writes the slot and advances `head` (the next `seq`) together under the feed's lock, then wakes the waiting subscribers; the lock is held for the write only, never during a read of the robot, and the reader never waits on a subscriber.
-- **Bound per session, alive per bridge.** `bridge.mic` is available from construction, with `latest()` `None` and no subscriber served until a session opens. The media session ([audio.md](audio.md)) binds the feed to its robot (`get_audio_sample`, with `get_input_channels()` and `get_input_audio_samplerate()` read once — the rate sizes a reported gap in milliseconds) and starts it right after `start_recording()`, and stops it right before `stop_recording()` — the feed's stop is pushed on the session's exit stack, so a failed open and a close unwind it like any other step. The feed is the session's, not the caller's: a consumer subscribes to it and never starts or stops it.
+- **Bound per session, alive per bridge.** `bridge.mic` is available from construction, with `latest()` `None` and no subscriber served until a session opens. The media session ([audio.md](audio.md)) binds the feed to its robot when it opens, at `connect()` (`get_audio_sample`, with `get_input_channels()` and `get_input_audio_samplerate()` read once — the rate sizes a reported gap in milliseconds); the bridge starts the feed first of its workers at `start()` and stops it last at `stop()` ([bridge.md](../core/bridge.md) "Lifecycle"), always inside the recording, which lasts as long as the connection — the feed's stop is pushed on the bridge session's exit stack, so a failed start and a stop unwind it like any other step. The feed is the bridge's, not the caller's: a consumer subscribes to it and never starts or stops it.
+- **The backlog, discarded at start.** The capture runs from `connect()` on and upstream queues what nobody reads (its appsink keeps the newest 200 buffers), so `start()` first empties that queue: on the reader thread, before the first publish, reads are dropped while each returns a chunk in less than `MIC_BACKLOG_S = 0.002` s — a queued chunk comes back at once, a live one after its 10 ms — and at most `MIC_RING_CHUNKS` of them. The first chunk published is one captured after `start()`; `seq` starts where the last session of the bridge left it.
+- **The first chunk, checked at connect.** `first_chunk(read_sample, timeout)` is the microphone's check in `connect()` ([bridge.md](../core/bridge.md) "The checks"): on a worker thread it loops the same `read_sample()` the feed's thread loops later, paced like the feed's empty passes, until a chunk comes back or `timeout` (`MIC_CHECK_S = 2` s) runs out, and returns whether one did. The chunk is dropped; a chunk of silence is a chunk.
 
 ### Subscribers — `audio_input()`
 
@@ -79,15 +81,15 @@ MicFeed()
 
 ### `fake` backend support
 
-`FakeReachyMini.media.get_audio_sample()` ([robot.md](../core/robot.md)) is paced like the real backend's capture: the first call returns a chunk at once, and each later call returns the next `(160, 2)` zero chunk once 10 ms have elapsed since the previous one, blocking until then on the feed's thread — so the feed publishes 100 chunks a second, as on the robot, and a subscriber's timing in `tests/` is real. `tests/` observe on the fake: two subscribers both receiving every `seq`, in order, with no gap; a mono and a raw subscriber side by side over the same chunks; a subscriber stalled past the ring reporting one gap and resuming at the oldest chunk while a fast one beside it loses nothing; `preroll_s` yielding chunks published before the call; a cancelled subscriber leaving the others streaming; every subscriber ending when the session closes; `latest()` `None` before entry and after exit; a `get_audio_sample` that raises leaving the feed recovering when chunks return.
+`FakeReachyMini.media.get_audio_sample()` ([robot.md](../core/robot.md)) is paced like the real backend's capture: the first call returns a chunk at once, and each later call returns the next `(160, 2)` zero chunk once 10 ms have elapsed since the previous one, blocking until then on the feed's thread — so the feed publishes 100 chunks a second, as on the robot, and a subscriber's timing in `tests/` is real. `tests/` observe on the fake: two subscribers both receiving every `seq`, in order, with no gap; a mono and a raw subscriber side by side over the same chunks; a subscriber stalled past the ring reporting one gap and resuming at the oldest chunk while a fast one beside it loses nothing; `preroll_s` yielding chunks published before the call; a cancelled subscriber leaving the others streaming; every subscriber ending when the session closes; `latest()` `None` before `start()`, on a connected bridge too, and after `stop()`; a backlog queued before `start()` never published; a `get_audio_sample` that raises leaving the feed recovering when chunks return.
 
 ## Relationship to the other specs
 
-- **[audio.md](audio.md):** the media session binds, starts and stops the feed; `audio_input()` is the feed's subscriber; the int16-LE contract and the conversion helpers.
+- **[audio.md](audio.md):** the media session binds the feed, the bridge starts and stops it; `audio_input()` is the feed's subscriber; the int16-LE contract and the conversion helpers.
 - **[bridge.md](../core/bridge.md):** `bridge.mic`; `audio_input(mono, preroll_s)`; `MicChunk` exported from the front door.
 - **[camera.md](../vision/camera.md):** the same one-reader rule over upstream's other one-shot pull; latest value there, a ring with cursors here.
 - **[robot.md](../core/robot.md):** `media.get_audio_sample` is consumed by the feed alone; the fake's paced capture.
-- **[testing_support.md](../testing/testing_support.md):** the `audio` probe reads the feed's `latest()`, never `get_audio_sample()` beside it.
+- **[testing_support.md](../testing/testing_support.md):** the `audio` capability is the bridge's own (`bridge.capabilities`), read at connect before the feed runs; a test reads the feed, never `get_audio_sample()` beside it.
 - **[control_panel.md](../examples/control_panel.md):** the mic meter is one subscriber among any others.
 
 ## Open questions

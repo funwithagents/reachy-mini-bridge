@@ -350,16 +350,82 @@ def test_bridge_mic_reads_and_two_audio_input_subscribers() -> None:
     assert bridge.mic.latest() is None
 
 
-def test_media_session_runs_its_own_feed_when_none_is_given() -> None:
+def test_media_session_binds_its_own_feed_when_none_is_given() -> None:
     session = MediaSession(FakeReachyMini())
 
     async def run() -> MicChunk | None:
         await session.start()
         try:
+            assert not session.mic.running  # bound, not started: the bridge starts it
+            await session.mic.start()
             await _take(session.audio_input(), 1)
             return session.mic.latest()
         finally:
             await session.stop()
 
     assert asyncio.run(run()) is not None
+    # The close stopped the feed it left running, before the recording.
+    assert not session.mic.running
     assert session.mic.latest() is None
+
+
+# --- the first chunk, checked at connect; the backlog discarded at start
+# (specs/audio/microphone.md) ---
+
+
+def test_first_chunk_waits_for_a_late_chunk_and_gives_up_at_the_timeout() -> None:
+    reads = {"n": 0}
+
+    def late() -> npt.NDArray[np.float32] | None:
+        reads["n"] += 1
+        return None if reads["n"] < 4 else np.zeros((160, 2), dtype=np.float32)
+
+    assert microphone_module.first_chunk(late, timeout=2.0) is True
+    assert reads["n"] == 4
+    started = time.perf_counter()
+    assert microphone_module.first_chunk(lambda: None, timeout=0.15) is False
+    assert time.perf_counter() - started >= 0.15
+
+
+def test_start_discards_the_backlog_the_capture_queued_meanwhile() -> None:
+    """The capture runs from connect on; what it queued while nobody read comes back at
+    once and is dropped, so a subscriber's first chunk was captured after ``start()``
+    — and ``seq`` counts on from the feed's last session."""
+    # A queued chunk is negative, a live one positive: what reaches a subscriber says
+    # which it was.
+    queued = [-0.5] * 50
+
+    def read() -> npt.NDArray[np.float32]:
+        if queued:
+            return np.full((160, 1), queued.pop(), dtype=np.float32)
+        time.sleep(0.01)  # a live chunk takes its 10 ms
+        return np.full((160, 1), 0.5, dtype=np.float32)
+
+    feed = MicFeed(read, channels=1, sample_rate=16000)
+
+    async def run() -> tuple[int, int, list[int]]:
+        await feed.start()
+        await asyncio.sleep(0.1)
+        await feed.stop()
+        before = feed.published_count
+        queued.extend([-0.5] * 50)  # queued again between sessions
+        await feed.start()
+        try:
+            stream = feed.subscribe(
+                mono=True, preroll_s=2.0
+            )  # from the session's start
+            firsts = [await anext(stream) for _ in range(3)]
+            latest = feed.latest()
+            assert latest is not None
+            return (
+                before,
+                latest.seq,
+                [int.from_bytes(chunk[:2], "little", signed=True) for chunk in firsts],
+            )
+        finally:
+            await feed.stop()
+
+    before, latest_seq, first_samples = asyncio.run(run())
+    assert all(sample > 0 for sample in first_samples)  # live chunks only
+    assert latest_seq >= before  # seq counts on across sessions
+    assert queued == []  # the whole backlog was read and dropped

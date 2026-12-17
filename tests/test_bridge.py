@@ -958,12 +958,16 @@ def test_a_cancel_caught_inside_the_wobbling_pause_still_restores_it() -> None:
 def test_cancelled_library_load_is_reused_by_the_next_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The library loads at connect; one that fails there is loaded again by the first
+    # verb that needs it, and a cancel of that verb leaves the load for the next.
     loads = 0
     started, release = threading.Event(), threading.Event()
 
     def slow_load(self: ReachyMiniBridge) -> Any:
         nonlocal loads
         loads += 1
+        if loads == 1:
+            raise OSError("offline")
         started.set()
         release.wait()
         return bridge_module._FakeRecordedMoves()
@@ -972,6 +976,7 @@ def test_cancelled_library_load_is_reused_by_the_next_call(
 
     async def run() -> list[str]:
         async with ReachyMiniBridge("fake") as bridge:
+            assert "emotions" not in bridge.capabilities
             task = asyncio.create_task(bridge.list_emotions())
             while not started.is_set():
                 await asyncio.sleep(0.01)
@@ -982,7 +987,7 @@ def test_cancelled_library_load_is_reused_by_the_next_call(
             return await bridge.list_emotions()
 
     assert asyncio.run(run()) == ["happy", "sad", "curious"]
-    assert loads == 1
+    assert loads == 2
 
 
 def test_cancel_during_bring_up_exits_the_robot(
@@ -4668,3 +4673,314 @@ def test_a_person_who_leaves_during_an_emotion_is_lost_once_the_head_is_back(
     # the miss window (TRACK_LOST_S, 0.3 here) of that — after the move, where counting from the
     # departure would have lost them 0.3 s into the head's absence.
     assert lost_after >= 1.2
+
+
+# --- connect, then start (specs/core/bridge.md "Lifecycle") ---------------------------
+
+
+_ACTING = {"set_target", "enable_motors", "disable_motors", "media.play_sound"}
+
+
+def test_connect_gets_everything_ready_and_runs_nothing() -> None:
+    async def run() -> ReachyMiniBridge:
+        bridge = ReachyMiniBridge("fake")
+        await bridge.connect()
+        try:
+            assert bridge.connected and not bridge.running
+            assert bridge.capabilities == {"motion", "camera", "audio", "emotions"}
+            assert isinstance(bridge.robot, FakeReachyMini)
+            assert bridge.daemon is not None
+            await asyncio.sleep(0.2)  # long enough for a loop, a feed, a breath
+            names = _command_names(bridge)
+            assert names[:2] == ["media.start_recording", "media.start_playing"]
+            assert not _ACTING & set(names)
+            assert bridge.camera.latest() is None and bridge.mic.latest() is None
+            assert not bridge.faces.value.active
+            for verb in (
+                lambda: bridge.say("hello", _ToneSynth()),
+                lambda: bridge.play_emotion("happy"),
+                lambda: bridge.set_presence(False),
+                lambda: bridge.get_motors_state(),
+                lambda: bridge.list_emotions(),
+            ):
+                with pytest.raises(BridgeError, match="while the bridge runs"):
+                    await verb()
+            with pytest.raises(BridgeError, match="while the bridge runs"):
+                bridge.audio_input()
+        finally:
+            await bridge.disconnect()
+        return bridge
+
+    bridge = asyncio.run(run())
+    assert not bridge.connected and bridge.capabilities == frozenset()
+    assert bridge.daemon is None
+    with pytest.raises(BridgeError, match="while the bridge is connected"):
+        _ = bridge.robot
+
+
+def test_sessions_over_one_connection_keep_it_and_reset_the_modes() -> None:
+    """``stop()`` returns the bridge to where its ``start()`` found it: connected, the
+    same robot and the same media session, the modes back to the config's; a second
+    session runs over it, and ``disconnect()`` closes it once."""
+
+    async def run() -> FakeReachyMini:
+        bridge = ReachyMiniBridge("fake")
+        await bridge.connect()
+        robot = _fake(bridge)
+        await bridge.start()
+        assert bridge.running and bridge.connected
+        assert await bridge.get_motors_state() in {
+            "enabled",
+            "disabled",
+        }  # readable now
+        await bridge.set_presence(False)
+        await bridge.stop()
+        assert bridge.connected and not bridge.running
+        assert bridge.robot is robot and bridge.presence is True
+        assert bridge.camera.latest() is None and bridge.mic.latest() is None
+        await bridge.start()
+        assert await bridge.list_emotions() == ["happy", "sad", "curious"]
+        frame = await _first_frame(bridge, timeout=2.0)
+        assert frame is not None
+        await bridge.stop()
+        assert "media.stop_recording" not in [n for n, _ in robot.commands]
+        await bridge.disconnect()
+        return robot
+
+    robot = asyncio.run(run())
+    names = [n for n, _ in robot.commands]
+    assert names.count("media.start_recording") == 1
+    assert names.count("media.stop_recording") == 1
+    assert names[-1] == "__exit__"
+
+
+def test_start_without_connect_connects_and_its_stop_disconnects() -> None:
+    async def run() -> tuple[ReachyMiniBridge, FakeReachyMini]:
+        async with ReachyMiniBridge("fake") as bridge:
+            assert bridge.connected and bridge.running
+            assert "camera" in bridge.capabilities
+            robot = _fake(bridge)
+        return bridge, robot
+
+    bridge, robot = asyncio.run(run())
+    assert not bridge.connected and bridge.capabilities == frozenset()
+    assert robot.commands[-1][0] == "__exit__"
+
+
+def test_disconnect_stops_a_running_session_and_the_calls_are_idempotent() -> None:
+    async def run() -> tuple[ReachyMiniBridge, FakeReachyMini]:
+        bridge = ReachyMiniBridge("fake")
+        await bridge.stop()  # not running: a no-op
+        await bridge.disconnect()  # not connected: a no-op
+        await bridge.connect()
+        with pytest.raises(BridgeError, match="already connected"):
+            await bridge.connect()
+        await bridge.stop()  # connected, not running: a no-op
+        assert bridge.connected
+        await bridge.start()
+        with pytest.raises(BridgeError, match="already running"):
+            await bridge.start()
+        robot = _fake(bridge)
+        await bridge.disconnect()  # the session first, then the connection
+        await bridge.disconnect()
+        return bridge, robot
+
+    bridge, robot = asyncio.run(run())
+    assert not bridge.running and not bridge.connected
+    names = [n for n, _ in robot.commands]
+    # The session's teardown — wobbling switched off — ran before the connection's.
+    assert names.index("disable_wobbling") < names.index("media.stop_recording")
+    assert names[-1] == "__exit__"
+
+
+def test_the_detector_is_built_at_connect_and_kept_across_sessions() -> None:
+    built: list[_OwnedFaceDetector] = []
+
+    def factory() -> _OwnedFaceDetector:
+        built.append(_OwnedFaceDetector())
+        return built[-1]
+
+    config = ReachyMiniConfig(
+        backend="fake",
+        face_detection=FaceDetectionSettings(
+            detector="custom", enabled=True, face_detector=factory
+        ),
+    )
+
+    async def run() -> None:
+        bridge = ReachyMiniBridge(config)
+        await bridge.connect()
+        assert len(built) == 1 and not bridge.faces.value.active
+        for _ in range(2):
+            await bridge.start()
+            await _until(
+                lambda: bridge.faces.value.active and bool(bridge.faces.value.faces)
+            )
+            await bridge.stop()
+            assert built[0].closed == 0  # kept for the next session
+        assert len(built) == 1
+        await bridge.disconnect()
+
+    asyncio.run(run())
+    assert len(built) == 1 and built[0].closed == 1
+
+
+def test_a_detector_not_asked_for_at_connect_is_built_and_released_by_the_session() -> (
+    None
+):
+    built: list[_OwnedFaceDetector] = []
+
+    def factory() -> _OwnedFaceDetector:
+        built.append(_OwnedFaceDetector())
+        return built[-1]
+
+    config = ReachyMiniConfig(
+        backend="fake",
+        face_detection=FaceDetectionSettings(
+            detector="custom", enabled=False, face_detector=factory
+        ),
+    )
+
+    async def run() -> None:
+        bridge = ReachyMiniBridge(config)
+        await bridge.connect()
+        assert built == []
+        await bridge.start()
+        await bridge.set_face_detection(True)
+        assert len(built) == 1
+        await bridge.stop()
+        assert built[0].closed == 1  # built by the session, released with it
+        await bridge.disconnect()
+
+    asyncio.run(run())
+    assert len(built) == 1 and built[0].closed == 1
+
+
+def test_a_failing_detector_fails_connect_with_everything_unwound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    robot = FakeReachyMini()
+    monkeypatch.setattr(bridge_module, "build_robot", lambda backend, **kw: robot)
+
+    def broken() -> _OwnedFaceDetector:
+        raise OSError("no model")
+
+    config = ReachyMiniConfig(
+        backend="fake",
+        face_detection=FaceDetectionSettings(
+            detector="custom", enabled=True, face_detector=broken
+        ),
+    )
+    bridge = ReachyMiniBridge(config)
+    with pytest.raises(BridgeError, match="could not be built"):
+        asyncio.run(bridge.connect())
+    assert not bridge.connected
+    names = [n for n, _ in robot.commands]
+    assert "media.stop_recording" in names and names[-1] == "__exit__"
+
+
+def test_a_part_that_does_not_answer_is_left_out_and_the_session_still_runs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(bridge_module._camera, "CAMERA_CHECK_S", 0.2)
+    monkeypatch.setattr(bridge_module._microphone, "MIC_CHECK_S", 0.2)
+    robot = FakeReachyMini()
+    robot.media.camera = None  # type: ignore[assignment]  # a client holding no camera
+    robot.media.get_audio_sample = lambda: None  # type: ignore[method-assign]  # silent
+    monkeypatch.setattr(bridge_module, "build_robot", lambda backend, **kw: robot)
+
+    async def run() -> frozenset[str]:
+        bridge = ReachyMiniBridge("fake")
+        with caplog.at_level(logging.WARNING, logger="reachy_mini_bridge.bridge"):
+            await bridge.connect()
+        capabilities = bridge.capabilities
+        await bridge.start()  # a missing part is a fact about the setup, not a failure
+        assert bridge.running
+        await bridge.disconnect()
+        return capabilities
+
+    assert asyncio.run(run()) == {"motion", "emotions"}
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("holds no camera" in w for w in warnings)
+    assert any("microphone delivered no chunk" in w for w in warnings)
+
+
+def test_a_cancelled_connect_unwinds_and_the_bridge_connects_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancel during the camera's check — a thread waiting on a frame that never
+    comes — returns once that wait ends, with everything unwound; the bridge is
+    reusable."""
+    monkeypatch.setattr(bridge_module._camera, "CAMERA_CHECK_S", 0.5)
+    silent = FakeReachyMini()
+    silent.media.get_frame = lambda: None  # type: ignore[method-assign, assignment]
+    robots = iter([silent, FakeReachyMini()])
+    monkeypatch.setattr(
+        bridge_module, "build_robot", lambda backend, **kw: next(robots)
+    )
+
+    async def run() -> bool:
+        bridge = ReachyMiniBridge("fake")
+        task = asyncio.create_task(bridge.connect())
+        await asyncio.sleep(0.2)  # inside the camera's check
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not bridge.connected
+        async with bridge:
+            return "camera" in bridge.capabilities
+
+    assert asyncio.run(run())
+    assert silent.commands[-1][0] == "__exit__"
+
+
+def test_a_cancelled_start_on_a_connected_bridge_leaves_it_connected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    class _SlowWobbling(FakeReachyMini):
+        def enable_wobbling(self) -> None:
+            if not release.is_set():
+                entered.set()
+                release.wait(5)
+            super().enable_wobbling()
+
+    robot = _SlowWobbling()
+    monkeypatch.setattr(bridge_module, "build_robot", lambda backend, **kw: robot)
+
+    async def run() -> None:
+        bridge = ReachyMiniBridge("fake")
+        await bridge.connect()
+        task = asyncio.create_task(bridge.start())
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert bridge.connected and not bridge.running
+        assert bridge.mic.latest() is None and not bridge.mic.running
+        await bridge.start()  # the connection serves the next session
+        assert bridge.running
+        await bridge.disconnect()
+
+    asyncio.run(run())
+    names = [n for n, _ in robot.commands]
+    assert names.count("media.start_recording") == 1  # one connection throughout
+
+
+def test_a_cancel_during_disconnect_is_absorbed_until_it_has_finished() -> None:
+    async def run() -> tuple[ReachyMiniBridge, FakeReachyMini]:
+        bridge = ReachyMiniBridge("fake")
+        await bridge.connect()
+        robot = _fake(bridge)
+        task = asyncio.create_task(bridge.disconnect())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return bridge, robot
+
+    bridge, robot = asyncio.run(run())
+    assert not bridge.connected
+    assert robot.commands[-1][0] == "__exit__"

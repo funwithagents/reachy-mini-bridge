@@ -46,9 +46,11 @@ from reachy_mini_bridge.fake_reachy_mini import FakeReachyMini
 
 @asynccontextmanager
 async def _open(session: MediaSession) -> AsyncIterator[MediaSession]:
-    """``start()`` / ``stop()`` around a block — what the bridge does with the session."""
+    """``start()`` / ``stop()`` around a block, the mic feed started inside it — what the
+    bridge does with the session and its feed."""
     await session.start()
     try:
+        await session.mic.start()
         yield session
     finally:
         await session.stop()

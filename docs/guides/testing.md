@@ -165,9 +165,9 @@ the live daemon, once per run:
 
 | Capability | What the probe checks |
 |---|---|
-| `motion` | the backend reports a status |
-| `audio` | recording yields a mic sample (a sound device — or a PulseAudio null sink, below) |
-| `camera` | a camera frame comes back on `bridge.camera` (needs a GL context: offscreen through EGL on Linux, a window elsewhere) |
+| `motion` | the backend reports a status — the bridge's own check at connect, read from `bridge.capabilities` |
+| `audio` | the microphone delivers a chunk (a sound device — or a PulseAudio null sink, below) — the bridge's own check at connect |
+| `camera` | a first camera frame arrives (needs a GL context: offscreen through EGL on Linux, a window elsewhere) — the bridge's own check at connect |
 | `motor_states` | the daemon honors `set_motors_state("enabled" / "disabled")`: any hardware daemon, read from its status (not a simulation); never a sim, which ignores the change and keeps reporting `enabled` |
 | `gravity_compensation` | the hardware daemon runs the Placo kinematics engine — a harness-spawned one does with `REACHY_MINI_E2E_KINEMATICS=placo` (the `placo` extra); never a sim, which accepts the mode and does nothing |
 | `props:face` | the daemon runs the bridge's test scene (every sim the harness spawns does), which has a pool of portraits (bodies of kind `face`) — hidden until spawned; the bridge's `yunet` detector, which `live_bridge` configures, finds it in the rendered camera |
