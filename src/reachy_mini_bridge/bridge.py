@@ -585,6 +585,15 @@ class ReachyMiniBridge:
             )
         return self._session_media
 
+    def _require_connection_media(self, verb: str) -> MediaSession:
+        # What the connection has already read — the mic format — reads while connected
+        # (specs/core/bridge.md "Lifecycle"), running or not.
+        if self._media is None:
+            raise BridgeError(
+                f"{verb} is only available while the bridge is connected (`await bridge.connect()` or `await bridge.start()`, or `async with ReachyMiniBridge(...)`)"
+            )
+        return self._media
+
     def _require_motion(self) -> MotionSession:
         if self._motion is None:
             raise BridgeError(
@@ -1299,8 +1308,14 @@ class ReachyMiniBridge:
     # --- expression ---
 
     async def list_emotions(self) -> list[str]:
-        """Names of the recorded moves in the emotions library."""
-        self._require_running("list_emotions")
+        """Names of the recorded moves in the emotions library — the connection's, so
+        readable from :meth:`connect` on, running or not (specs/core/bridge.md
+        "Lifecycle"); ``BridgeError`` on a bridge that is not connected. A library that
+        failed to load at connect is loaded here."""
+        if self._connection is None:
+            raise BridgeError(
+                "list_emotions is only available while the bridge is connected (`await bridge.connect()` or `await bridge.start()`, or `async with ReachyMiniBridge(...)`)"
+            )
         moves = await self._get_recorded_moves()
         return list(moves.list_moves())
 
@@ -1997,13 +2012,17 @@ class ReachyMiniBridge:
 
     @property
     def mic_sample_rate(self) -> int:
-        """Sample rate (Hz) of :meth:`audio_input` — configure your ASR to it."""
-        return self._require_media().mic_sample_rate
+        """Sample rate (Hz) of :meth:`audio_input` — configure your ASR to it. Reads from
+        :meth:`connect` on, ahead of the session; ``BridgeError`` on a bridge that is
+        not connected, or whose robot client holds no audio."""
+        return self._require_connection_media("mic_sample_rate").mic_sample_rate
 
     @property
     def mic_channels(self) -> int:
-        """Raw capture channel count (the ``mono=False`` layout)."""
-        return self._require_media().mic_channels
+        """Raw capture channel count (the ``mono=False`` layout). Reads from
+        :meth:`connect` on; ``BridgeError`` on a bridge that is not connected, or whose
+        robot client holds no audio."""
+        return self._require_connection_media("mic_channels").mic_channels
 
 
 def _default_synthesizer(

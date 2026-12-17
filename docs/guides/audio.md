@@ -99,6 +99,7 @@ async with ReachyMiniBridge("fake") as bridge:
         break  # stop iterating to stop the stream
 ```
 
+- `mic_sample_rate` and `mic_channels` read from `connect()` on, so a host that connects ahead configures its recognizer before `start()`; they raise `BridgeError` when the robot client holds no audio (`bridge.capabilities` lacks `"audio"`).
 - `audio_input(mono=True)` yields **int16 little-endian PCM `bytes`**, mono by default (`mono=False` keeps the channels interleaved), at `mic_sample_rate` — 16 kHz, the format streaming recognizers take as linear16. The bridge converts the capture's float32 stereo; it never resamples.
 - Each call is **a subscriber of its own** over the running capture: iterate to consume, `break` to stop, and it ends on its own when the session closes, so a consumer task you await at shutdown finishes cleanly. Call it while the session runs; the check runs at the call, not at the first `async for`.
 - **Several consumers at once** each call `audio_input()` and each get every chunk, in order, at their own pace — a recognizer and a wake-word detector on mono, a direction estimator on `mono=False`. A consumer that stalls for more than the 2 s the bridge buffers loses the chunks it missed (a warning is logged) and slows no one else.
