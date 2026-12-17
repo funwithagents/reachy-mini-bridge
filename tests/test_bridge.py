@@ -2000,7 +2000,9 @@ def test_camera_publishes_the_fakes_frames_while_entered() -> None:
     async def run() -> Any:
         async with bridge:
             assert bridge.camera is camera  # the same object inside
-            return await _first_frame(bridge, timeout=1.5 / FAKE_FRAME_HZ)
+            # the check at connect took the fake's first frame: the feed's first is the
+            # next one, a frame period on — the rest of the wait is for a slow host
+            return await _first_frame(bridge, timeout=5.0 / FAKE_FRAME_HZ)
 
     frame = asyncio.run(run())
     assert camera.latest() is None  # after exit: no frame from a camera that is gone

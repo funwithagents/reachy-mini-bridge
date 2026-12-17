@@ -19,6 +19,7 @@ bridge session this module's (specs/testing/testing.md "Daemon lifecycle")."""
 from __future__ import annotations
 
 import asyncio
+import itertools
 import math
 import time
 from collections.abc import Callable
@@ -742,7 +743,9 @@ def test_a_face_gone_for_good_hands_over_to_the_other_then_the_head_is_released(
     onto it; that one despawned too, attention reads `watching` once its person has left (`TRACK_LOST_S`)."""
     bridge, _caps = live_bridge
 
-    async def scenario() -> tuple[float, Track, int, list[Any], float, tuple[Any, Any]]:
+    async def scenario() -> tuple[
+        float, Track, int, int, list[Any], float, tuple[Any, Any]
+    ]:
         await _prepare(bridge)
         await bridge.start_head_tracking()
         first = face_scene.spawn(face_at(LATERAL_M))
@@ -767,10 +770,18 @@ def test_a_face_gone_for_good_hands_over_to_the_other_then_the_head_is_released(
         # What the detector and the tracker hold at the end — the evidence when a face
         # shows up after both portraits are gone (a phantom seen once on a CI runner).
         final = (bridge.head_tracking.value, bridge.faces.value)
-        return switched_after, track, other.track_id, changes.woken, lost_after, final
+        return (
+            switched_after,
+            track,
+            followed,
+            other.track_id,
+            changes.woken,
+            lost_after,
+            final,
+        )
 
-    switched_after, track, other_id, woken, lost_after, final = live_bridge.run(
-        scenario()
+    switched_after, track, followed_id, other_id, woken, lost_after, final = (
+        live_bridge.run(scenario())
     )
     print(
         f"\n[e2e] switched after {switched_after:.2f} s, released after {lost_after:.2f} s"
@@ -780,9 +791,12 @@ def test_a_face_gone_for_good_hands_over_to_the_other_then_the_head_is_released(
     assert switched_after >= TRACKING_SWITCH_S - 0.2  # the head waited first
     states = [(r.attention, r.track_id) for r in woken]
     print(f"[e2e] head tracking changes: {states}")
-    # the other face first, the release last; between them only re-engagements — the
-    # detector may re-identify the portrait under a new track_id while the head sweeps
-    # across it, and the tracker then waits and switches to it, as it should
+    # changes on the first face before its despawn reached the tracker (its personal
+    # space, entered or left at the boundary) come first; then the other face, the
+    # release last; between them only re-engagements — the detector may re-identify the
+    # portrait under a new track_id while the head sweeps across it, and the tracker
+    # then waits and switches to it, as it should
+    states = list(itertools.dropwhile(lambda s: s == ("engaged", followed_id), states))
     assert states[0] == ("engaged", other_id)
     assert states[-1] == ("watching", None)
     assert all(attention == "engaged" for attention, _ in states[:-1])
