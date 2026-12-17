@@ -114,6 +114,8 @@ await bridge.start()    # on the event loop that will await the verbs
 await bridge.stop()     # idempotent; eases the head to neutral, closes everything in order
 ```
 
+A host that gets ready ahead of the interaction connects first: `await bridge.connect()` does the slow, fallible part — the daemon, the connection, the audio devices, the models — and checks each part of the robot without moving it, so a loading screen can show what came up (`bridge.capabilities`: `"motion"`, `"camera"`, `"audio"`, `"emotions"`). `start()` is then quick; `stop()` leaves the bridge connected for the next `start()`, and `await bridge.disconnect()` closes it at shutdown ([reference/api.md](reference/api.md#lifecycle)).
+
 One event loop owns a session: start it, await its verbs and stop it on the same loop. A synchronous host runs the bridge on a background loop and submits each call to it, as the [control panel](../examples/control_panel/) does. Tasks you start around the bridge — an ASR consumer over `audio_input()`, a subscriber on `faces.changes()` — are yours to cancel and await before the session ends.
 
 ## Waiting for what you need

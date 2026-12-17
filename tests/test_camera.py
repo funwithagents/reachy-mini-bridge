@@ -459,3 +459,33 @@ def test_a_follower_never_yields_a_frame_of_a_later_session() -> None:
     got, ended, latest_id = asyncio.run(run())
     assert got == [1] and ended
     assert latest_id == 2  # the later session ran; the old follower saw none of it
+
+
+# --- the first frame, checked at connect (specs/vision/camera.md) ---
+
+
+def test_first_frame_waits_for_a_late_frame_and_publishes_nothing() -> None:
+    reads = {"n": 0}
+
+    def late() -> tuple[npt.NDArray[np.uint8], float | None] | None:
+        reads["n"] += 1
+        return None if reads["n"] < 3 else (np.zeros((4, 6, 3), dtype=np.uint8), None)
+
+    feed = CameraFeed(late, None)
+    image = camera_module.first_frame(late, timeout=2.0)
+    assert image is not None and image.shape == (4, 6, 3)
+    assert reads["n"] == 3
+    assert feed.latest() is None and feed.published_count == 0
+
+
+def test_first_frame_gives_up_at_the_timeout_and_survives_a_raising_read() -> None:
+    def broken() -> tuple[npt.NDArray[np.uint8], float | None] | None:
+        raise RuntimeError("pipeline down")
+
+    started = time.perf_counter()
+    assert camera_module.first_frame(broken, timeout=0.2) is None
+    elapsed = time.perf_counter() - started
+    assert 0.2 <= elapsed < 1.0
+    started = time.perf_counter()
+    assert camera_module.first_frame(lambda: None, timeout=0.15) is None
+    assert time.perf_counter() - started >= 0.15

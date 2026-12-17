@@ -20,14 +20,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
-import numpy.typing as npt
 import pytest
 
 from reachy_mini_bridge import daemon
 from reachy_mini_bridge import face_detection as face_detection_module
 from reachy_mini_bridge import robot as robot_module
 from reachy_mini_bridge.bridge import ReachyMiniBridge
-from reachy_mini_bridge.camera import CameraFeed
 from reachy_mini_bridge.config import (
     KINEMATICS_ENGINES,
     DaemonConfig,
@@ -39,7 +37,6 @@ from reachy_mini_bridge.config import (
 )
 from reachy_mini_bridge.errors import DaemonError, SimSceneError
 from reachy_mini_bridge.face_detection import PixelFace
-from reachy_mini_bridge.microphone import MicFeed
 from reachy_mini_bridge.testing import (
     BridgeLoop,
     LiveBridge,
@@ -407,7 +404,7 @@ def test_declared_probes_run_once_with_the_bridge_and_a_raising_one_fails(
 ):
     """Each declared probe gets the started bridge, once per run; a probe that raises is
     a failure of the probing fixture, never an absent capability."""
-    bridge: Any = SimpleNamespace(robot=object(), camera=None, mic=None)
+    bridge: Any = SimpleNamespace(robot=object(), capabilities=frozenset())
     seen: list[object] = []
 
     def asr_key(given: object) -> bool:
@@ -865,53 +862,37 @@ def test_the_run_can_discard_the_spawned_sim_s_audio_output(
         _daemon.audio_settings()
 
 
-# --- camera capability probe: through the bridge's feed, never beside it ---
+# --- motion, audio, camera: the bridge's own checks ---
 
 
-def test_camera_probe_reads_the_bridges_feed_and_never_get_frame(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The feed is the one reader of upstream's one-shot `get_frame()`; a probe calling it
-    beside the feed's thread would starve one or the other (specs/vision/camera.md). The
-    probe reads a real `CameraFeed`, bound to a reader the way the bridge binds it."""
-    monkeypatch.setattr(fixtures, "_CAMERA_PROBE_TIMEOUT", 1.0)
-    monkeypatch.setattr(fixtures, "_AUDIO_PROBE_TIMEOUT", 0.05)
+def test_motion_audio_and_camera_come_from_the_bridges_checks_never_its_media() -> None:
+    """The bridge checks the camera and the microphone at connect, as their one reader
+    (specs/testing/testing_support.md); the harness takes those three from
+    ``bridge.capabilities`` and never reads the media itself."""
 
     class _Media:
         def get_frame(self) -> None:
-            raise AssertionError("the probe must not read get_frame() beside the feed")
+            raise AssertionError("the harness must not read get_frame()")
 
         def get_audio_sample(self) -> None:
-            return None
+            raise AssertionError("the harness must not read get_audio_sample()")
 
     robot: Any = SimpleNamespace(
-        client=SimpleNamespace(get_status=lambda: SimpleNamespace(backend_status={})),
+        client=SimpleNamespace(
+            get_status=lambda: SimpleNamespace(
+                backend_status={}, simulation_enabled=True, mockup_sim_enabled=False
+            )
+        ),
         media=_Media(),
     )
-    reads = {"n": 0}
-
-    def late_reader() -> tuple[npt.NDArray[np.uint8], float | None] | None:
-        reads["n"] += 1
-        if reads["n"] < 3:
-            return None  # nothing yet: the probe keeps waiting on the feed
-        return np.zeros((4, 4, 3), dtype=np.uint8), None
-
-    feed = CameraFeed(late_reader, None)
-    asyncio.run(feed.start())
-    try:
-        caps = fixtures._probe_capabilities(robot, None, feed)
-    finally:
-        asyncio.run(feed.stop())
-    assert "camera" in caps and "motion" in caps and "audio" not in caps
-
-    silent = CameraFeed(lambda: None, None)
-    asyncio.run(silent.start())
-    try:
-        assert "camera" not in fixtures._probe_capabilities(robot, None, silent)
-    finally:
-        asyncio.run(silent.stop())
-    # No feed given (a caller probing a bare robot): the capability is not claimed.
-    assert "camera" not in fixtures._probe_capabilities(robot, None)
+    checked = frozenset({"motion", "camera", "audio", "emotions"})
+    caps = fixtures._probe_capabilities(robot, None, checked)
+    assert {"motion", "camera", "audio"} <= caps
+    assert "emotions" not in caps  # the bridge's own word, outside the run's vocabulary
+    # What the bridge did not find, the harness does not claim.
+    assert not {"camera", "audio"} & fixtures._probe_capabilities(
+        robot, None, frozenset({"motion"})
+    )
 
 
 # --- faces capability probe ---
@@ -1066,63 +1047,6 @@ def test_motor_states_absent_when_the_daemon_does_not_answer():
     assert fixtures._probe_motor_states(robot) is False  # pyright: ignore[reportArgumentType]
 
 
-# --- audio capability probe ---
-
-
-class _SharedPipelineMedia:
-    """Upstream's shared record+play pipeline as it behaves on macOS.
-
-    Opened on the robot's card; once stopped, the next start reopens on the host default.
-    Records which thread pulled each sample, so a test sees who read the capture.
-    """
-
-    def __init__(self, *, yields_samples: bool = True) -> None:
-        self.device = "robot"
-        self.running = True  # the bridge's MediaSession already started it
-        self.yields_samples = yields_samples
-        self.readers: set[str] = set()
-
-    def start_recording(self) -> None:
-        if not self.running:
-            self.device = "host-default"
-        self.running = True
-
-    def stop_recording(self) -> None:
-        self.running = False
-
-    def get_audio_sample(self) -> npt.NDArray[np.float32] | None:
-        self.readers.add(threading.current_thread().name)
-        time.sleep(0.01)
-        if not (self.running and self.yields_samples):
-            return None
-        return np.zeros((160, 2), dtype=np.float32)
-
-
-def _probe_over_a_feed(media: _SharedPipelineMedia) -> bool:
-    """The probe as the harness runs it: over the bridge's mic feed, already reading."""
-    feed = MicFeed(media.get_audio_sample, channels=2, sample_rate=16000)
-    asyncio.run(feed.start())
-    try:
-        return fixtures._probe_audio(feed)
-    finally:
-        asyncio.run(feed.stop())
-
-
-def test_audio_probe_reads_the_feed_without_restarting_the_session():
-    media = _SharedPipelineMedia()
-    assert _probe_over_a_feed(media) is True
-    assert media.running and media.device == "robot"  # still the robot's mic
-    # Only the feed's thread pulled samples: the probe never read beside it.
-    assert media.readers == {"reachy-mini-mic"}
-
-
-def test_audio_probe_absent_when_no_sample_arrives(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(fixtures, "_AUDIO_PROBE_TIMEOUT", 0.2)
-    media = _SharedPipelineMedia(yields_samples=False)
-    assert _probe_over_a_feed(media) is False
-    assert media.running and media.device == "robot"
-
-
 def test_capabilities_are_probed_once_per_daemon_and_reused(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1135,8 +1059,7 @@ def test_capabilities_are_probed_once_per_daemon_and_reused(
     def probe(
         robot: object,
         address: tuple[str, int] | None = None,
-        camera: object = None,
-        mic: object = None,
+        checked: frozenset[str] = frozenset(),
         kinds: tuple[str, ...] = (),
     ) -> frozenset[str]:
         assert address is not None
@@ -1144,7 +1067,7 @@ def test_capabilities_are_probed_once_per_daemon_and_reused(
         return frozenset({"motion", f"port-{address[1]}"})
 
     monkeypatch.setattr(fixtures, "_probe_capabilities", probe)
-    bridge: Any = SimpleNamespace(robot=object(), camera=None, mic=None)
+    bridge: Any = SimpleNamespace(robot=object(), capabilities=frozenset())
     first = fixtures.probed_capabilities(bridge, ("127.0.0.1", 8000))
     again = fixtures.probed_capabilities(bridge, ("127.0.0.1", 8000))
     other = fixtures.probed_capabilities(bridge, ("127.0.0.1", 8010))

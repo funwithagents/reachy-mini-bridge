@@ -185,7 +185,9 @@ class MediaSession:
     Opened once (``start_recording`` + ``start_playing``, optional XVF3800 config) and
     torn down once. Owning both directions is what makes echo cancellation work.
     The mic feed (``mic``, the bridge's ``bridge.mic``; a feed of its own when none is
-    given) is bound and started right after the recording and stopped right before it.
+    given) is bound to the capture right after the recording opens; the bridge starts
+    and stops it with each session, and a close stops it first if it still runs, so its
+    reader never outlives the recording.
     Teardown stops exactly what started, even when opening or closing fails partway;
     ``say`` and ``audio_input`` raise :class:`BridgeError` outside an open session.
     Reads all rates/channels from the SDK getters so the same code is correct on the
@@ -234,15 +236,14 @@ class MediaSession:
                 media.start_recording, lambda _: media.stop_recording()
             )
             stack.push_async_callback(asyncio.to_thread, media.stop_recording)
-            # The mic feed reads only while recording: started right after it, its stop
-            # unwinds right before it (specs/audio/microphone.md "Bound per session").
+            # The mic feed reads only while recording: bound to the capture here, started
+            # and stopped by the bridge with each session, inside the recording
+            # (specs/audio/microphone.md "Bound per session, alive per bridge").
             self._mic.bind(
                 media.get_audio_sample,
                 media.get_input_channels(),
                 media.get_input_audio_samplerate(),
             )
-            await self._mic.start()
-            stack.push_async_callback(self._mic.stop)
             await cancel_safe_step(media.start_playing, lambda _: media.stop_playing())
             stack.push_async_callback(asyncio.to_thread, media.stop_playing)
             if self._audio_config is not None:
@@ -267,13 +268,16 @@ class MediaSession:
         # Read as closed even if a stop raises; the stack still runs every stop.
         self._exit_stack = None
         if stack is not None:
-            await stack.aclose()
+            try:
+                await self._mic.stop()  # a no-op unless a session left it running
+            finally:
+                await stack.aclose()
 
     def _require_open(self, verb: str) -> None:
         if self._exit_stack is None:
             raise BridgeError(
                 f"{verb} requires an open media session "
-                "(the bridge opens it: `await bridge.start()`, "
+                "(the bridge opens it: `await bridge.connect()` or `await bridge.start()`, "
                 "or `async with ReachyMiniBridge(...)`)"
             )
 
@@ -291,7 +295,8 @@ class MediaSession:
 
     @property
     def mic(self) -> MicFeed:
-        """The session's mic feed — the one reader of the capture."""
+        """The session's mic feed — the one reader of the capture, bound here and
+        started and stopped by its owner, the bridge, with each session."""
         return self._mic
 
     def audio_input(

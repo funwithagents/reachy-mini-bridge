@@ -59,24 +59,43 @@ The [control panel](../../examples/control_panel/) is built on it, through app-s
 
 ## Lifecycle
 
-The bridge is a session. `await bridge.start()` brings everything up in order — the managed daemon when configured, the robot connection, the media session, the camera feed, wobbling, the detection loop with the head tracker, the motion loop — and `await bridge.stop()` tears it down in reverse: the motion loop eases the head to neutral, detection stops, wobbling is turned back off (the setting is shared by every app on the daemon), the camera feed, the media session, the connection and an owned daemon close, each even when another fails; the modes reset to the config's values so `start()` may follow.
+The bridge is a connection and, over it, a session. It is in one of three states: **constructed** (the config stored, nothing running), **connected** (everything ready, nothing running) and **running** (every verb available).
+
+- **`await bridge.connect()`** gets everything ready: the managed daemon when configured, the robot connection, the media session, how the daemon runs (`bridge.daemon`), one passive check of each part (`bridge.capabilities`, below), the emotions library and, when the config asks for detection, the detector's model. It sends the robot no command and starts no thread of the bridge's.
+- **`await bridge.start()`** starts the session: the mic feed, the camera feed, wobbling, the detection loop with the head tracker, the motion loop. On a bridge that is not connected it connects first.
+- **`await bridge.stop()`** tears the session down in reverse: the motion loop eases the head to neutral, detection stops, wobbling is turned back off (the setting is shared by every app on the daemon), the feeds stop, each even when another fails; the modes reset to the config's values so `start()` may follow. It returns the bridge to where its `start()` found it: still connected after a `connect()` of yours, fully down when `start()` did the connecting.
+- **`await bridge.disconnect()`** lets go of the connection: a running session stopped first, then the detector released, the media session, the connection and an owned daemon closed.
 
 ```python
 async with ReachyMiniBridge.from_json_file("robot.json") as bridge:   # start() … stop()
     ...
 
 bridge = ReachyMiniBridge.from_json_file("robot.json")                 # a host with lifecycle hooks
-await bridge.start()
+await bridge.connect()       # at boot, behind a loading screen: the slow, fallible part
 ...
-await bridge.stop()
+await bridge.start()         # when the interaction begins: quick, nothing left to discover
+...
+await bridge.stop()          # still connected: start() may follow
+await bridge.disconnect()    # at shutdown
 ```
 
-- **`async with` is the recommended form**: the block stops the session on every way out, a cancel included. The `start()` / `stop()` pair is for hosts with lifecycle hooks of their own — a web framework's lifespan, a GUI, a pytest fixture, an agent runtime.
+**What the connection checks.** `connect()` reads each part once without acting on it — no target sent, no torque switched, no sound played — and publishes what answered as `bridge.capabilities`, a `frozenset[str]`:
+
+| Name | Present when |
+|---|---|
+| `"motion"` | the daemon reports a backend status (its motor control mode is read with it) |
+| `"camera"` | a frame arrived within 5 s |
+| `"audio"` | the microphone delivered a chunk within 2 s (silence counts) |
+| `"emotions"` | the emotions library loaded |
+
+A part that does not answer is a fact about the setup, not a failure — a headless sim on macOS has no camera — so `connect()` returns without it and logs one warning naming the part. A host that needs a part reads the set after `connect()` and decides. What `connect()` raises for is what cannot be held at all: a daemon that cannot start, a connection refused, an audio device that cannot open, a detector that cannot be built.
+
+- **`async with` is the recommended form**: the block stops the session on every way out, a cancel included, and disconnects. The `start()` / `stop()` pair is for hosts with lifecycle hooks of their own — a web framework's lifespan, a GUI, a pytest fixture, an agent runtime; `connect()` / `disconnect()` around it for a host that gets ready ahead of the interaction, or runs several sessions over one connection.
 - **One event loop owns a session.** The bridge is loop-bound: its detection loop is an asyncio task on the loop that started it, its observables publish there. Start and stop it on the same loop, and await its verbs there. A synchronous host runs the bridge on a background loop and submits calls to it, as the [control panel](../../examples/control_panel/) does.
-- **Overlapping lifecycle calls are not supported.** `start()` on a running bridge raises `BridgeError`; `stop()` on a stopped one is a no-op. Calling `stop()` while `start()` is still running, or two `start()`s at once, is outside the contract — cancel the `start()` task instead, which unwinds what it started.
-- **A failed or cancelled start leaks nothing**: the steps already up are undone in reverse and the error (or the cancel) propagates. A repeated cancel during that cleanup is absorbed; the cleanup completes.
-- **A cancelled `stop()` completes too**: the teardown is owned once begun — the head eased to neutral and the motion thread joined before the connection closes — and the cancel propagates after it.
-- **`bridge.running`** says whether the session is up. `bridge.robot`, `say`, `say_stream`, `play_audio`, `play_audio_stream`, `play_sound`, `audio_input`, `camera.frames()` / `camera.wait_for()` and the mode verbs need a running session and raise `BridgeError` otherwise; `faces`, `head_tracking`, `camera`, `mic` and the mode properties read at any time (their inactive values outside a session).
+- **Overlapping lifecycle calls are not supported.** `connect()` on a connected bridge and `start()` on a running one raise `BridgeError`; `stop()` on a bridge that is not running and `disconnect()` on one that is not connected are no-ops. Calling `stop()` while `start()` is still running, or two `start()`s at once, is outside the contract — cancel the `start()` task instead, which unwinds what it started.
+- **A failed or cancelled `connect()` or `start()` leaks nothing**: the steps already up are undone in reverse and the error (or the cancel) propagates — a `start()` on a connected bridge leaves it connected. A repeated cancel during that cleanup is absorbed; the cleanup completes.
+- **A cancelled `stop()` or `disconnect()` completes too**: the teardown is owned once begun — the head eased to neutral and the motion thread joined before the connection closes — and the cancel propagates after it.
+- **`bridge.connected`** and **`bridge.running`** say where the bridge is; a running bridge is connected. `bridge.robot`, `bridge.daemon` and `bridge.capabilities` are the connection's and read while connected. Every verb — `say`, `say_stream`, `play_audio`, `play_audio_stream`, `play_sound`, `play_emotion`, `list_emotions`, `get_motors_state`, `set_motors_state`, `audio_input`, `camera.frames()` / `camera.wait_for()` and the mode verbs — needs a running session and raises `BridgeError` otherwise, on a connected bridge too; `faces`, `head_tracking`, `camera`, `mic` and the mode properties read at any time (their inactive values outside a session).
 - **A daemon the bridge started is stopped on exit** — a robot's goes to sleep; a borrowed daemon (`daemon.spawn: "auto"` finding one, or `"never"`) is left running.
 - **Applications own their tasks.** A task you start around the bridge — an ASR consumer over `audio_input()`, a subscriber on `faces.changes()` — is yours to cancel and await; leaving the `async with` block does not cancel it. Every `audio_input()` stream and every `camera.frames()` follower ends on its own when the session closes, so a task draining one finishes cleanly when awaited. A `changes()` iterator does not: the observables belong to the bridge object and outlive its sessions ([specs/core/observable.md](../../specs/core/observable.md) "Semantics") — a subscriber is told of the close through a published value (`faces` and `head_tracking` turn inactive) and then waits for the next session's first publication. Cancel and await such a task yourself, or `break` on the inactive report, before awaiting it at shutdown:
 
@@ -150,9 +169,10 @@ Tracking implies detection, and needs a `face_detection.detector` in the config:
 | `face_detection`, `face_detector` | `bool`, factory \| `None` | The caller's detection switch; the registered custom detector's factory |
 | `presence`, `idle`, `idle_move`, `wobbling` | `bool`, `str`, factory \| `None`, `bool` | The idle behaviour's switches |
 | `mic_sample_rate`, `mic_channels` | `int`, `int` | The capture format behind `audio_input` (16 kHz; stereo on the robot and the sim) |
-| `robot`, `raw` | `ReachyMini \| FakeReachyMini` | The upstream object, while running ("The escape hatch") |
-| `daemon` | `DaemonInfo \| None` | How the session's daemon runs, as it reports it: `kinematics_engine` for any daemon; `launcher`, `camera`, `audio` (the devices the bridge then opens too), `scene`, `headless`, `preload_datasets`, `sim_displays` from the bridge's launchers, `None` where a daemon does not say; `None` outside a session |
-| `running`, `config`, `synthesizer_error` | `bool`, `ReachyMiniConfig`, `Exception \| None` | Session state; the config; a voice that failed to build |
+| `robot`, `raw` | `ReachyMini \| FakeReachyMini` | The upstream object, while connected ("The escape hatch") |
+| `daemon` | `DaemonInfo \| None` | How the connection's daemon runs, as it reports it: `kinematics_engine` for any daemon; `launcher`, `camera`, `audio` (the devices the bridge then opens too), `scene`, `headless`, `preload_datasets`, `sim_displays` from the bridge's launchers, `None` where a daemon does not say; `None` while not connected |
+| `capabilities` | `frozenset[str]` | What the connection's checks found: `"motion"`, `"camera"`, `"audio"`, `"emotions"` ("Lifecycle"); empty while not connected |
+| `connected`, `running`, `config`, `synthesizer_error` | `bool`, `bool`, `ReachyMiniConfig`, `Exception \| None` | Connection state; session state; the config; a voice that failed to build |
 
 ### The values
 
@@ -231,18 +251,18 @@ followed = bridge.head_tracking.value.track_id                # whom the head fo
 
 | Error | Raised by | Meaning |
 |---|---|---|
-| `BridgeError` | any verb | The base: a refused call (no voice configured, a verb outside a session, `start()` on a running bridge, a bring-up step that failed, an emotion cut short by a motor rest) |
+| `BridgeError` | any verb | The base: a refused call (no voice configured, a verb outside a session, `connect()` on a connected bridge, `start()` on a running one, a bring-up step that failed — a detector that cannot be built among them —, an emotion cut short by a motor rest) |
 | `MotorsNotEnabledError` | `play_emotion` | Motors are not `"enabled"`; nothing was sent |
 | `GravityCompensationUnsupportedError` | `set_motors_state("gravity_compensation")` | The daemon's kinematics engine does not support it; nothing was sent |
 | `AudioInterruptedError` | `play_audio`, `play_audio_stream` | A newer utterance — a `say`, `say_stream`, `play_audio` or `play_audio_stream` — replaced this one |
 | `SpeechInterruptedError` | `say`, `say_stream` | The same, for the two verbs that speak text; a subclass of `AudioInterruptedError` |
 | `TypeError` | `play_audio`, `play_audio_stream`, `say_stream` | Samples that are not float32 numpy arrays; an array given to `play_audio_stream` or a `str` to `say_stream`; a stream that is not async |
 | `SoundInterruptedError` | `play_sound` | A newer sound file (an emotion's included) replaced this one |
-| `DaemonError` | `start()` | The managed daemon could not be started, found or reached in time (`reachy_mini_bridge.errors`) |
+| `DaemonError` | `connect()`, `start()` | The managed daemon could not be started, found or reached in time (`reachy_mini_bridge.errors`) |
 | `ConfigError` | the `from_*` constructors | An invalid config; a `ValueError`, not a `BridgeError` |
 | `ValueError` | `start_head_tracking`, `set_tracking`, `set_face_detection(True)`, `set_face_detector`, `set_idle_move`, `set_idle`, `set_motors_state`, `play_emotion`, `play_sound` | A mode that needs a detector with none configured; a pinned `track_id` that is not a person present; a factory that is not callable or builds the wrong thing; an unknown idle mode; an unknown motor state; an emotion name the library does not have; a sound file whose duration cannot be read |
 | `FileNotFoundError` | `play_sound` | The name is neither a file on this machine nor one of the SDK's built-in sounds; nothing played |
-| upstream's own exceptions | `start()`, `bridge.robot` | A connection the SDK could not make — no daemon at `robot.host:port` with nothing to spawn — propagates from `start()` as `reachy_mini` raises it, unwrapped (a managed daemon's failures are the bridge's `DaemonError`); what you call on `bridge.robot` raises what the SDK raises |
+| upstream's own exceptions | `connect()`, `start()`, `bridge.robot` | A connection the SDK could not make — no daemon at `robot.host:port` with nothing to spawn — propagates from `connect()` (or the `start()` that connects) as `reachy_mini` raises it, unwrapped (a managed daemon's failures are the bridge's `DaemonError`); what you call on `bridge.robot` raises what the SDK raises |
 
 Every `BridgeError` subclass carries a message a tool can return to an agent as the reason.
 
@@ -252,7 +272,7 @@ Every `BridgeError` subclass carries a message a tool can return to an agent as 
 
 - **Spanning verbs** — `say`, `say_stream`, `play_audio`, `play_audio_stream`, `play_sound`, `play_emotion`, the `audio_input` stream, a `camera.frames()` follower — run for as long as their effect, and the cancel ends it: queued speech flushed, a sound file stopped, a trajectory no longer commanded, the wobbler reset. There is no rewind: the head stays where the cancel caught it, and the idle move blends in from there. A cancel owns only its own effect — cancelling a `say` does not stop a `play_sound`, cancelling an emotion waiting in the queue stops nothing that plays.
 - **Instant verbs** — `set_motors_state`, `get_motors_state`, `start_head_tracking` / `stop_head_tracking` / `set_tracking`, `set_wobbling`, `set_presence` / `set_idle` / `set_idle_move` / `set_base_following`, `set_face_detection`, `list_emotions` — hand one short command to the SDK or the motion loop. The cancel returns promptly, but **an accepted command completes**: cancelling `set_motors_state("enabled")` once the command is accepted does not keep the motors from enabling, nor the motion loop from resuming with them. Likewise a `set_face_detection(False)` or `stop_head_tracking` that has begun stopping the detector finishes releasing it before the cancel propagates, while a `set_face_detection(True)` cancelled during its detector's build leaves the switch off and discards the build. What outlives the call is a mode, undone by its counterpart verb (`set_motors_state("disabled")`, `stop_head_tracking`, …), not by the cancel.
-- **Bring-up, `start()`**, is the one spanning verb whose cancel waits: the step in flight (a daemon spawn, the robot connect, a media start) cannot be interrupted in its thread, so it finishes and is undone before the `CancelledError` propagates — up to `daemon.startup_timeout` for a spawn. An `asyncio.timeout` around the `async with` therefore bounds the *start* of the cleanup, not its end: budget for the step when you set one.
+- **Bring-up, `connect()` and `start()`**, is the one spanning verb whose cancel waits: the step in flight (a daemon spawn, the robot connect, a media start, a check's wait, a detector's build) cannot be interrupted in its thread, so it finishes and is undone before the `CancelledError` propagates — up to `daemon.startup_timeout` for a spawn. An `asyncio.timeout` around the `async with` therefore bounds the *start* of the cleanup, not its end: budget for the step when you set one.
 
 What runs together, and who wins:
 

@@ -19,6 +19,7 @@ The checks for each symptom, in the order to make them, each pointing at the pag
 
 ## No camera frame — `bridge.camera.latest()` stays `None`
 
+- **Read what the connection found.** `"camera"` missing from `bridge.capabilities` means no frame arrived during `connect()`'s five-second check; its log carries one warning saying so, or that the client holds no camera at all. The causes below apply.
 - **Give it a moment.** The first frame of a fresh session can take a couple of seconds on a live daemon ([../getting-started.md](../getting-started.md#waiting-for-what-you-need)).
 - **A headless sim on macOS has no camera** — no GL context without a window; on Linux it renders offscreen through Mesa's EGL ([../reference/backends-and-capabilities.md](../reference/backends-and-capabilities.md#the-matrix), [linux.md](linux.md)).
 - **Permissions (macOS)**: a webcam feeding the sim needs camera access for the process that starts the daemon; a Lite's camera, for the process running the bridge ([../reference/backends-and-capabilities.md](../reference/backends-and-capabilities.md#what-each-setup-needs-installed)).

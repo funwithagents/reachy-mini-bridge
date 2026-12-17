@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
 __all__ = [
+    "MIC_BACKLOG_S",
+    "MIC_CHECK_S",
     "MIC_DOWN_S",
     "MIC_EMPTY_S",
     "MIC_RETRY_S",
@@ -38,6 +40,7 @@ __all__ = [
     "MicChunk",
     "MicFeed",
     "SampleReader",
+    "first_chunk",
 ]
 
 _logger = logging.getLogger(__name__)
@@ -52,6 +55,14 @@ MIC_RING_CHUNKS = 200
 MIC_EMPTY_S = 0.01
 MIC_RETRY_S = 0.1
 MIC_DOWN_S = 5.0
+# The backlog discarded at start (specs/audio/microphone.md "The backlog, discarded at
+# start"): the capture runs from connect on and upstream queues what nobody reads, so
+# before its first publish the reader drops every chunk that comes back sooner than
+# this — a queued chunk returns at once, a live one after its 10 ms. Read at run time.
+MIC_BACKLOG_S = 0.002
+# How long the microphone's check at connect waits for a chunk (specs/audio/microphone.md
+# "The first chunk, checked at connect").
+MIC_CHECK_S = 2.0
 
 # What the feed reads: the next capture chunk, float32 ``(frames, channels)``, or
 # ``None`` when nothing is queued yet.
@@ -71,16 +82,42 @@ class MicChunk:
     samples: npt.NDArray[np.float32] = field(compare=False)
 
 
+def first_chunk(read_sample: SampleReader, timeout: float) -> bool:
+    """The microphone's check at connect (specs/audio/microphone.md "The first chunk,
+    checked at connect"): loop ``read_sample`` — the feed's reader, before the feed runs
+    — paced like the feed's empty passes, until a chunk comes back or ``timeout`` runs
+    out, and say whether one did. The chunk is dropped; silence is a chunk. Blocking:
+    run it on a worker thread. A read that raises counts as no chunk and is tried
+    again."""
+    deadline = time.perf_counter() + timeout
+    while True:
+        read_at = time.perf_counter()
+        try:
+            got = read_sample()
+        except Exception as e:  # noqa: BLE001 - a failed read is one more empty pass
+            _logger.debug("mic check: read failed: %s", e)
+            got = None
+        if got is not None:
+            return True
+        now = time.perf_counter()
+        if now >= deadline:
+            return False
+        waited = now - read_at
+        if waited < MIC_EMPTY_S:
+            time.sleep(min(MIC_EMPTY_S - waited, deadline - now))
+
+
 class MicFeed:
     """The one reader of the robot's microphone (specs/audio/microphone.md "The feed"):
     ``start()`` spawns the reader thread, ``subscribe()`` makes an ``audio_input()``
     stream over the ring, ``latest()`` is the newest chunk from any thread, ``stop()``
     joins the thread and ends every subscriber.
 
-    Built unbound by the bridge (``bridge.mic`` exists from construction) and bound to
-    the session's robot by the media session through :meth:`bind`, which starts it
-    right after the recording; a test binds at construction. ``seq`` counts on across
-    ``start()`` / ``stop()``.
+    Built unbound by the bridge (``bridge.mic`` exists from construction), bound to the
+    connection's robot by the media session through :meth:`bind`, and started and
+    stopped by the bridge with each session; a test binds at construction. ``seq``
+    counts on across ``start()`` / ``stop()``. ``start()`` first discards what the
+    capture queued while nobody read.
     """
 
     def __init__(
@@ -237,9 +274,27 @@ class MicFeed:
 
     # --- the thread ---
 
+    def _drain_backlog(self, read_sample: SampleReader) -> None:
+        """Drop what the capture queued before ``start()``: every chunk that comes back
+        sooner than ``MIC_BACKLOG_S``, at most a ring's worth (specs/audio/microphone.md
+        "The backlog, discarded at start")."""
+        for _ in range(self._capacity):
+            if self._stop.is_set():
+                return
+            read_at = time.perf_counter()
+            try:
+                sample = read_sample()
+            except Exception:  # noqa: BLE001 - the loop's own rules handle a failing read
+                return
+            if sample is None or time.perf_counter() - read_at >= MIC_BACKLOG_S:
+                if sample is not None:  # a live chunk: the session's first
+                    self._publish(np.asarray(sample, dtype=np.float32))
+                return
+
     def _run(self) -> None:
         read_sample = self._read_sample
         assert read_sample is not None  # start() checked
+        self._drain_backlog(read_sample)
         failing_since: float | None = None
         down = False
         while not self._stop.is_set():

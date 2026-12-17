@@ -1605,3 +1605,74 @@ def test_a_recognised_person_jumping_across_the_frame_stays_one_person(
     before, after, woken = _run(run)
     assert after == before
     assert [(r.arrived, r.left) for r in woken] == [((), ()), ((before,), ())]
+
+
+# --- a detector handed in, and kept at stop (specs/vision/perception.md "Building the
+# detector", "Releasing the detector") ---
+
+
+def test_a_handed_detector_runs_without_a_build_and_stop_can_keep_it() -> None:
+    """The bridge builds the detector at connect and hands it to each session's loop:
+    the loop runs it without calling the factory, and ``stop(keep_detector=True)`` gives
+    the same object back, unreleased, for the next ``start``."""
+    scene = _Scene([_face(30, 24)])
+    closed: list[str] = []
+    built: list[_ClosingDetector] = []
+
+    def factory() -> _ClosingDetector:
+        detector = _ClosingDetector(scene, closed, f"built {len(built) + 1}")
+        built.append(detector)
+        return detector
+
+    async def run() -> tuple[object, object, list[str]]:
+        handed = fd.build_detector("custom", factory)
+        async with _running_custom(scene, factory=factory, start=False) as loop:
+            await loop.detection.start(handed)
+            await _wait_for(lambda: bool(loop.faces.value.faces))
+            kept = await loop.detection.stop(keep_detector=True)
+            assert closed == []  # kept, not released
+            assert not loop.faces.value.active
+            await loop.detection.start(kept)  # the next session's
+            await _wait_for(lambda: loop.faces.value.active)
+            second = await loop.detection.stop(keep_detector=True)
+            fd.close_detector(second)
+        return handed, kept, closed
+
+    handed, kept, closed_after = _run(run)
+    assert kept is handed
+    assert len(built) == 1  # the one build_detector made; the loop built none
+    assert closed_after == ["built 1"]
+
+
+def test_a_detector_handed_to_a_running_loop_is_released() -> None:
+    """Handing over transfers ownership: a loop already running keeps its own detector
+    and releases the one handed in, so nothing is leaked."""
+    scene = _Scene([_face(30, 24)])
+    closed: list[str] = []
+
+    async def run() -> list[str]:
+        async with _running_custom(scene) as loop:
+            extra = _ClosingDetector(scene, closed, "extra")
+            await loop.detection.start(extra)
+            return list(closed)
+
+    assert _run(run) == ["extra"]
+
+
+def test_build_detector_wraps_a_failing_factory_and_releases_a_bad_result() -> None:
+    def failing() -> fd.FaceDetector:
+        raise OSError("no model")
+
+    with pytest.raises(BridgeError, match="could not be built") as raised:
+        fd.build_detector("custom", failing)
+    assert isinstance(raised.value.__cause__, OSError)
+
+    released: list[str] = []
+
+    class _NoDetect:
+        def close(self) -> None:
+            released.append("closed")
+
+    with pytest.raises(ValueError, match="no callable"):
+        fd.build_detector("custom", _NoDetect)  # pyright: ignore[reportArgumentType]
+    assert released == ["closed"]
