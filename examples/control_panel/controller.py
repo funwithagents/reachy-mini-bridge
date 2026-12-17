@@ -114,6 +114,41 @@ class PeopleView:
     pinned_track_id: int | None
 
 
+@dataclass(frozen=True)
+class Modes:
+    """The modes the panel's switches set, as the bridge holds them — read by
+    :meth:`ControlPanelController.modes` on a session, by :func:`modes_of` off a config:
+    what a switch goes back to when its verb fails."""
+
+    face_detection: bool
+    tracking: bool
+    focus: bool
+    base_following: bool
+    mirroring: bool
+    approach: bool
+    personal_space: bool
+    presence: bool
+    idle: str
+    wobbling: bool
+
+
+def modes_of(config: ReachyMiniConfig) -> Modes:
+    """The modes a session on ``config`` starts in."""
+    tracking = config.motion.tracking
+    return Modes(
+        face_detection=config.face_detection.enabled,
+        tracking=tracking.enabled,
+        focus=tracking.focus,
+        base_following=config.motion.base_following.enabled,
+        mirroring=tracking.mirroring.enabled,
+        approach=tracking.approach.enabled,
+        personal_space=tracking.personal_space.enabled,
+        presence=config.motion.presence,
+        idle=config.motion.idle,
+        wobbling=config.motion.wobbling,
+    )
+
+
 @dataclass
 class PanelState:
     """Everything the panel displays, read in one go by :meth:`snapshot`."""
@@ -515,6 +550,23 @@ class ControlPanelController:
             mic_sample_rate=rate,
             busy=self.busy,
             emotions=self.emotions,
+        )
+
+    def modes(self) -> Modes:
+        """The modes as the bridge holds them now (plain reads, no robot round trip)."""
+        bridge = self._bridge
+        tracking = bridge.tracking
+        return Modes(
+            face_detection=bridge.face_detection,
+            tracking=tracking.enabled,
+            focus=tracking.focus,
+            base_following=bridge.base_following.enabled,
+            mirroring=tracking.mirroring.enabled,
+            approach=tracking.approach.enabled,
+            personal_space=tracking.personal_space.enabled,
+            presence=bridge.presence,
+            idle=bridge.idle,
+            wobbling=bridge.wobbling,
         )
 
     @property
